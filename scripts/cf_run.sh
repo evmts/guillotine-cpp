@@ -35,7 +35,9 @@ BUILD_URL=$("$CFBOX" sign --hours 24 cache/guillotine-cpp-build.tzst)
   --env "USER_CMD=$CMD" \
   "$REPO_ROOT" -- bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq clang lld cmake ninja-build libgmp-dev libssl-dev zstd > /dev/null
+curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+echo "deb http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-20 main" > /etc/apt/sources.list.d/llvm.list
+apt-get update -qq && apt-get install -y -qq clang-20 lld-20 llvm-20 cmake ninja-build libgmp-dev libssl-dev zstd > /dev/null 2>&1
 mkdir -p /opt /tmp/eest /tmp/bins /tmp/hillclimb
 curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C /opt &
 P1=$!
@@ -61,8 +63,8 @@ fi
 wait $P1 ${P2:+$P2} ${P3:+$P3} ${P4:+$P4} ${P5:+$P5} ${P6:+$P6}
 export EVM_DEPS=/opt/evm-deps
 export EEST_DIR=/tmp/eest/fixtures/state_tests
-export CC=clang
-export CXX=clang++
+export CC=clang-20
+export CXX=clang++-20
 cd /work
 bash -euo pipefail -c "$USER_CMD"
 if [[ "$SAVE_BUILD_CACHE" == "1" && -d /work/build ]]; then

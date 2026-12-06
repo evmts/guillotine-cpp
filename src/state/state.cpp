@@ -1,0 +1,99 @@
+#include "state/state.hpp"
+
+namespace guillotine {
+
+Account& State::insert(const Address& a) {
+    if ((pool_.size() + 1) * 2 > table_.size()) {
+        std::vector<Account*> bigger(table_.size() * 2, nullptr);
+        const uint64_t mask = bigger.size() - 1;
+        for (Account* p : table_) {
+            if (p == nullptr) continue;
+            uint64_t i = p->addr.hash() & mask;
+            while (bigger[i] != nullptr) i = (i + 1) & mask;
+            bigger[i] = p;
+        }
+        table_.swap(bigger);
+    }
+    pool_.emplace_back();
+    Account& acct = pool_.back();
+    acct.addr = a;
+    const uint64_t mask = table_.size() - 1;
+    uint64_t i = a.hash() & mask;
+    while (table_[i] != nullptr) i = (i + 1) & mask;
+    table_[i] = &acct;
+    return acct;
+}
+
+void State::revert(const Checkpoint& cp) noexcept {
+    // RIPEMD-160 precompile address: a touch of it survives a revert (the consensus quirk
+    // inherited from the Spurious Dragon mainnet incident).
+    static const Address ripemd = [] {
+        Address a;
+        a.b[19] = 3;
+        return a;
+    }();
+
+    while (journal_.size() > cp.journal_size) {
+        JournalEntry& e = journal_.back();
+        Account& a = *e.acct;
+        switch (e.kind) {
+        case Kind::Storage: a.storage.at(e.idx).value = e.prev; break;
+        case Kind::Transient: a.transient.at(e.idx).value = e.prev; break;
+        case Kind::WarmSlot: a.storage.at(e.idx).warm_epoch = 0; break;
+        case Kind::WarmAccount: a.warm_epoch = 0; break;
+        case Kind::Balance: a.balance = e.prev; break;
+        case Kind::Nonce: a.nonce = e.prev.w[0]; break;
+        case Kind::Code: a.code = code_keepalive_[e.idx]; break;
+        case Kind::Exists: a.exists = false; break;
+        case Kind::Touched:
+            if (!(a.addr == ripemd)) a.touched_epoch = 0;
+            break;
+        case Kind::Created: a.created_epoch = e.idx; break;
+        case Kind::Destructed: a.destructed_epoch = 0; break;
+        case Kind::Destroyed: {
+            Grave& g = graveyard_[e.idx];
+            a.exists = true;
+            a.nonce = g.nonce;
+            a.balance = g.balance;
+            a.code = std::move(g.code);
+            a.storage.swap(g.storage);
+            break;
+        }
+        }
+        journal_.pop_back();
+    }
+    if (journal_.empty()) {
+        graveyard_.clear();
+        code_keepalive_.clear();
+    }
+    logs.resize(cp.log_count);
+    log_data.resize(cp.log_data_size);
+    refund = cp.refund;
+}
+
+void State::destroy(Account& a) {
+    graveyard_.emplace_back();
+    Grave& g = graveyard_.back();
+    g.nonce = a.nonce;
+    g.balance = a.balance;
+    g.code = std::move(a.code);
+    g.storage.swap(a.storage);
+    journal_.push_back({Kind::Destroyed, static_cast<uint32_t>(graveyard_.size() - 1), &a, {}});
+    a.exists = false;
+    a.nonce = 0;
+    a.balance = {};
+    a.code = CodeRef{};
+}
+
+void State::finalize_transaction() {
+    for (Account* a : destructed_) {
+        if (a->destructed_epoch == epoch && a->exists) destroy(*a);
+    }
+    if (fork >= Fork::SpuriousDragon) {
+        for (Account* a : touched_) {
+            if (a->touched_epoch == epoch && a->exists && a->is_empty()) destroy(*a);
+        }
+    }
+}
+
+} // namespace guillotine

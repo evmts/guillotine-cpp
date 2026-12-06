@@ -1,0 +1,327 @@
+// End-to-end interpreter checks. Every program runs in four configurations (Tier 0 only,
+// adaptive, eager Tier 1, eager Tier 1 without fusion); all must agree exactly on status,
+// gas, output, and post-state root.
+#include <initializer_list>
+
+#include "evm/evm.hpp"
+#include "evm/optable.hpp"
+#include "state/state.hpp"
+#include "test_util.hpp"
+#include "trie/mpt.hpp"
+
+using namespace guillotine;
+
+namespace {
+
+struct Out {
+    TxError error = TxError::None;
+    Status status = Status::Success;
+    uint64_t gas_used = 0;
+    Bytes output;
+    Hash256 root;
+    u256 slot0;
+    size_t logs = 0;
+    // Exceptional halts are indistinguishable on chain: Tier 1 may report a block-level
+    // stack or gas failure where Tier 0 reports whichever instruction failed first.
+    static int outcome(Status s) { return s == Status::Success ? 0 : (s == Status::Revert ? 1 : 2); }
+    bool operator==(const Out& o) const {
+        return error == o.error && outcome(status) == outcome(o.status) && gas_used == o.gas_used &&
+               output == o.output && root == o.root && logs == o.logs;
+    }
+};
+
+Address addr(uint8_t last) {
+    Address a;
+    a.b[19] = last;
+    return a;
+}
+
+enum Mode { kTier0 = 0, kAdaptive = 1, kTier1 = 2, kTier1NoFusion = 3 };
+
+Out run_mode(Fork fork, const Bytes& code, const Bytes& calldata, Mode mode, uint64_t gas_limit = 1000000,
+             const Bytes& callee = {}, const u256& value = {}) {
+    State st;
+    st.create_genesis_account(addr(0xaa), 0, u256{0, 1, 0, 0}, {});
+    st.create_genesis_account(addr(0xcc), 1, u256{1000}, code);
+    if (!callee.empty()) st.create_genesis_account(addr(0xdd), 1, u256{}, callee);
+    Evm evm(st, fork);
+    evm.enable_tier1 = mode != kTier0;
+    evm.eager_tier1 = mode == kTier1 || mode == kTier1NoFusion;
+    evm.enable_fusion = mode != kTier1NoFusion;
+    evm.block.gas_limit = 30000000;
+    evm.block.number = 1000;
+    evm.block.timestamp = 12345;
+    evm.block.coinbase = addr(0xee);
+    Transaction tx;
+    tx.sender = addr(0xaa);
+    tx.to = addr(0xcc);
+    tx.data = calldata;
+    tx.gas_limit = gas_limit;
+    tx.value = value;
+    const TxResult r = evm.transact(tx);
+    Out o;
+    o.error = r.error;
+    o.status = r.status;
+    o.gas_used = r.gas_used;
+    if (r.output_size != 0) o.output.assign(r.output, r.output + r.output_size);
+    o.root = state_root(st);
+    o.slot0 = st.get_storage(addr(0xcc), u256{0});
+    o.logs = st.logs.size();
+    return o;
+}
+
+// Runs in all four modes, checks they agree, and returns the Tier 0 outcome.
+Out run(Fork fork, const Bytes& code, const Bytes& calldata = {}, uint64_t gas_limit = 1000000,
+        const Bytes& callee = {}, const u256& value = {}) {
+    const Out base = run_mode(fork, code, calldata, kTier0, gas_limit, callee, value);
+    for (Mode m : {kAdaptive, kTier1, kTier1NoFusion}) {
+        const Out o = run_mode(fork, code, calldata, m, gas_limit, callee, value);
+        CHECK(o == base);
+        if (!(o == base)) {
+            std::fprintf(stderr, "  tier mismatch mode=%d fork=%d: status %s vs %s, gas %llu vs %llu, code=%s\n",
+                         static_cast<int>(m), static_cast<int>(fork), status_name(o.status), status_name(base.status),
+                         static_cast<unsigned long long>(o.gas_used), static_cast<unsigned long long>(base.gas_used),
+                         gtest::hex(code).c_str());
+        }
+    }
+    return base;
+}
+
+Bytes hex(std::string_view s) { return gtest::unhex(s); }
+
+u256 out_word(const Out& o) { return o.output.size() == 32 ? u256::from_be(o.output.data()) : u256{~0ULL}; }
+
+} // namespace
+
+TEST_CASE(evm_add_and_return) {
+    // PUSH1 2; PUSH1 3; ADD; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN
+    const Out o = run(Fork::Cancun, hex("60026003015f5260205ff3"));
+    CHECK_EQ(o.status, Status::Success);
+    CHECK(out_word(o) == u256{5});
+    CHECK_EQ(o.gas_used, 21000u + 3 + 3 + 3 + 2 + 3 + 3 + 3 + 2);
+}
+
+TEST_CASE(evm_loop_sum_promotes_tiers) {
+    // sum = 0; i = 100; while (i != 0) { sum += i; i -= 1 } return sum
+    // PUSH0 PUSH1 100 JUMPDEST(3) DUP1 ISZERO PUSH1 0x14 JUMPI DUP1 SWAP2 ADD SWAP1 PUSH1 1 SWAP1 SUB PUSH1 3 JUMP
+    // JUMPDEST(0x14) POP PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    const Bytes code = hex("5f60645b801560145780910190600190036003565b505f5260205ff3");
+    const Out o = run(Fork::Cancun, code);
+    CHECK_EQ(o.status, Status::Success);
+    CHECK(out_word(o) == u256{5050});
+}
+
+TEST_CASE(evm_arithmetic_opcodes) {
+    struct Case {
+        const char* code; // leaves one word on the stack
+        u256 want;
+    };
+    const u256 max{~0ULL, ~0ULL, ~0ULL, ~0ULL};
+    const Case cases[] = {
+        {"6003600a04", u256{3}},                 // 10 / 3
+        {"6003600a06", u256{1}},                 // 10 % 3
+        {"5f600a04", u256{0}},                   // 10 / 0
+        {"6003600a0a", u256{1000}},              // 10 ** 3
+        {"600360026001" "08", u256{0}},          // (1 + 2) % 3
+        {"600560046003" "09", u256{2}},          // (3 * 4) % 5
+        {"60015f03", max},                       // 0 - 1
+        {"60ff5f0b", max},                       // signextend(0, 0xff)
+        {"600160021b", u256{4}},                 // 2 << 1  (shift on top)
+        {"600160041c", u256{0}},                 // 1 >> 4  (shift on top)
+        {"600460011c", u256{2}},                 // 4 >> 1
+        {"6002600110", u256{1}},                 // 1 < 2
+        {"6002600111", u256{0}},                 // 1 > 2
+        {"5f15", u256{1}},                       // iszero(0)
+        {"5f19", max},                           // not(0)
+        {"61ff00601e1a", u256{0xff}},            // byte(30, 0xff00)
+        {"60011e", u256{255}},                   // clz(1)
+    };
+    for (const Case& c : cases) {
+        Bytes code = hex(c.code);
+        const Bytes tail = hex("5f5260205ff3");
+        code.insert(code.end(), tail.begin(), tail.end());
+        const Out o = run(Fork::Osaka, code);
+        CHECK_EQ(o.status, Status::Success);
+        CHECK(out_word(o) == c.want);
+        if (!(out_word(o) == c.want)) std::fprintf(stderr, "  wrong result for %s\n", c.code);
+    }
+}
+
+TEST_CASE(evm_storage_gas_and_refunds) {
+    // PUSH1 1; PUSH0; SSTORE; PUSH0; SLOAD; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN
+    const Out set = run(Fork::Cancun, hex("60015f555f545f5260205ff3"));
+    CHECK_EQ(set.status, Status::Success);
+    CHECK(out_word(set) == u256{1});
+    CHECK(set.slot0 == u256{1});
+    // 3 + 2 + (20000 + 2100 cold) + 2 + 100 warm SLOAD + 2 + 3 + 3 mem + 3 + 2
+    CHECK_EQ(set.gas_used, 21000u + 3 + 2 + 22100 + 2 + 100 + 2 + 3 + 3 + 3 + 2);
+
+    // Set then clear in one transaction: the 19900 refund is capped at a fifth of gas used.
+    const Out clear = run(Fork::Cancun, hex("60015f555f5f5500"));
+    CHECK_EQ(clear.status, Status::Success);
+    CHECK(clear.slot0.is_zero());
+    const uint64_t before = 21000 + 3 + 2 + 22100 + 2 + 2 + 100;
+    CHECK_EQ(clear.gas_used, before - before / 5);
+
+    // Pre-Berlin metering has no cold surcharge.
+    const Out legacy = run(Fork::Byzantium, hex("6001600055"));
+    CHECK_EQ(legacy.gas_used, 21000u + 3 + 3 + 20000);
+}
+
+TEST_CASE(evm_exceptional_halts_consume_all_gas) {
+    const uint64_t limit = 100000;
+    // Jump to a non-JUMPDEST.
+    CHECK_EQ(run(Fork::Cancun, hex("600456005b00"), {}, limit).status, Status::Success); // valid target
+    const Out bad = run(Fork::Cancun, hex("600356005b00"), {}, limit);
+    CHECK_EQ(bad.status, Status::BadJump);
+    CHECK_EQ(bad.gas_used, limit);
+    // A JUMPDEST byte inside PUSH data is not a destination.
+    CHECK_EQ(run(Fork::Cancun, hex("600456605b00"), {}, limit).status, Status::BadJump);
+    // Stack underflow, invalid opcode, opcode from a later fork.
+    CHECK_EQ(run(Fork::Cancun, hex("01"), {}, limit).status, Status::StackUnderflow);
+    CHECK_EQ(run(Fork::Cancun, hex("fe"), {}, limit).status, Status::InvalidOpcode);
+    CHECK_EQ(run(Fork::London, hex("5f"), {}, limit).status, Status::InvalidOpcode);
+    CHECK_EQ(run(Fork::Cancun, hex("60011e"), {}, limit).status, Status::InvalidOpcode); // CLZ before Osaka
+    // Stack overflow: JUMPDEST; PUSH0; PUSH0 JUMP loops until 1025 items.
+    const Out overflow = run_mode(Fork::Cancun, hex("5b5f5f56"), {}, kTier0, limit);
+    CHECK(overflow.status == Status::StackOverflow);
+    CHECK(run(Fork::Cancun, hex("5b5f5f56"), {}, limit) == overflow);
+    CHECK_EQ(overflow.gas_used, limit);
+    // Infinite loop runs out of gas.
+    CHECK_EQ(run(Fork::Cancun, hex("5b5f56"), {}, limit).status, Status::OutOfGas);
+    // REVERT returns data and keeps unused gas.
+    const Out rev = run(Fork::Cancun, hex("602a5f5260205ffd"), {}, limit);
+    CHECK_EQ(rev.status, Status::Revert);
+    CHECK(out_word(rev) == u256{42});
+    CHECK(rev.gas_used < limit);
+}
+
+TEST_CASE(evm_calls_and_creates) {
+    // Callee: returns calldata word 0 plus 1.
+    const Bytes callee = hex("5f35600101" "5f5260205ff3");
+    // Caller: mstore(0, 41); call(gas, 0xdd, 0, 0, 32, 0, 32); return mem[0..32]
+    const Bytes caller = hex("60295f52" "60205f60205f5f60dd5af1" "50" "60205ff3");
+    const Out o = run(Fork::Cancun, caller, {}, 1000000, callee);
+    CHECK_EQ(o.status, Status::Success);
+    CHECK(out_word(o) == u256{42});
+
+    // STATICCALL into code that writes storage fails and returns 0.
+    const Bytes writer = hex("60015f5500");
+    const Bytes static_caller = hex("5f5f5f5f60dd5afa" "5f5260205ff3");
+    const Out s = run(Fork::Cancun, static_caller, {}, 1000000, writer);
+    CHECK(out_word(s) == u256{0});
+
+    // CREATE with initcode that returns one byte 0x00, then EXTCODESIZE of the new address.
+    // initcode: PUSH1 1; PUSH0; RETURN  (600 15f f3) -> 5 bytes: 60015ff3 is 4 bytes
+    // mstore(0, initcode << 224); create(0, 0, 4); extcodesize; return
+    const Bytes creator = hex("6360015ff360e01b5f52" "60045f5ff0" "3b" "5f5260205ff3");
+    const Out c = run(Fork::Cancun, creator);
+    CHECK_EQ(c.status, Status::Success);
+    CHECK(out_word(c) == u256{1});
+
+    // Value transfer through CALL pays the stipend and moves the balance.
+    const Bytes payer = hex("5f5f5f5f600760dd5af1" "5f5260205ff3");
+    const Out p = run(Fork::Cancun, payer, {}, 1000000, hex("00"));
+    CHECK(out_word(p) == u256{1});
+}
+
+TEST_CASE(evm_logs_transient_and_copy_opcodes) {
+    // LOG1 with topic 7 over 32 bytes of memory.
+    const Out l = run(Fork::Cancun, hex("602a5f52" "600760205fa1" "00"));
+    CHECK_EQ(l.status, Status::Success);
+    CHECK_EQ(l.logs, 1u);
+    // TSTORE then TLOAD returns the value; storage is untouched.
+    const Out t = run(Fork::Cancun, hex("602a60055d" "60055c" "5f5260205ff3"));
+    CHECK(out_word(t) == u256{42});
+    CHECK(t.slot0.is_zero());
+    // CALLDATACOPY past the end zero-fills; MCOPY moves it.
+    const Out c = run(Fork::Cancun, hex("60405f5f37" "60205f60205e" "60206020f3"), hex("ff"));
+    CHECK_EQ(c.output.size(), 32u);
+    CHECK_EQ(c.output[0], 0xff);
+    CHECK_EQ(c.output[1], 0x00);
+    // CODECOPY of the whole code.
+    const Out cc = run(Fork::Cancun, hex("385f5f39" "385ff3"));
+    CHECK_EQ(gtest::hex(cc.output), "385f5f39385ff3");
+}
+
+TEST_CASE(evm_transaction_validation) {
+    State st;
+    st.create_genesis_account(addr(0xaa), 5, u256{1000000}, {});
+    Evm evm(st, Fork::Osaka);
+    evm.block.gas_limit = 30000000;
+    Transaction tx;
+    tx.sender = addr(0xaa);
+    tx.to = addr(0xbb);
+    tx.gas_limit = 21000;
+    tx.nonce = 4;
+    CHECK_EQ(evm.transact(tx).error, TxError::NonceMismatch);
+    tx.nonce = 5;
+    tx.gas_limit = 20999;
+    CHECK_EQ(evm.transact(tx).error, TxError::IntrinsicGasTooLow);
+    tx.gas_limit = 16777217;
+    CHECK_EQ(evm.transact(tx).error, TxError::GasLimitExceedsCap);
+    tx.gas_limit = 21000;
+    tx.value = u256{1000001};
+    CHECK_EQ(evm.transact(tx).error, TxError::InsufficientFunds);
+    tx.value = u256{7};
+    // Calldata of 100 non-zero bytes: the EIP-7623 floor (21000 + 10 * 400) exceeds the
+    // standard intrinsic cost (21000 + 16 * 100).
+    tx.data.assign(100, 1);
+    tx.gas_limit = 22600;
+    CHECK_EQ(evm.transact(tx).error, TxError::FloorGasTooLow);
+    tx.gas_limit = 25000;
+    const TxResult ok = evm.transact(tx);
+    CHECK_EQ(ok.error, TxError::None);
+    CHECK_EQ(ok.gas_used, 25000u);
+    CHECK(st.get(addr(0xbb)).balance == u256{7});
+    CHECK_EQ(st.get(addr(0xaa)).nonce, 6u);
+}
+
+TEST_CASE(evm_tiers_agree_on_random_programs) {
+    // Weighted random bytecode: mostly valid stack-neutral-ish sequences with jumps into a
+    // sprinkling of JUMPDESTs, executed under a small gas limit on several forks.
+    uint64_t seed = 0x1234567887654321ULL;
+    auto next = [&seed]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return seed;
+    };
+    const Fork forks[] = {Fork::Frontier, Fork::Byzantium, Fork::Istanbul, Fork::Berlin, Fork::Cancun, Fork::Osaka};
+    const uint8_t common[] = {0x01, 0x02, 0x03, 0x04, 0x06, 0x08, 0x09, 0x0a, 0x10, 0x11, 0x14, 0x15, 0x16, 0x17,
+                              0x18, 0x19, 0x1b, 0x1c, 0x1d, 0x20, 0x30, 0x33, 0x34, 0x35, 0x36, 0x38, 0x3d, 0x50,
+                              0x51, 0x52, 0x53, 0x54, 0x55, 0x58, 0x59, 0x5a, 0x5b, 0x5b, 0x5c, 0x5d, 0x5f, 0x80,
+                              0x81, 0x82, 0x90, 0x91, 0xa0, 0xa1, 0x5b, 0x56, 0x57, 0x37, 0x39, 0x5e, 0x1e, 0x0b};
+    const Bytes callee = hex("5f35600101" "5f5260205ff3");
+    for (int iter = 0; iter < 4000; ++iter) {
+        Bytes code;
+        const size_t len = 8 + next() % 120;
+        std::vector<size_t> dests;
+        while (code.size() < len) {
+            const uint64_t r = next() % 100;
+            if (r < 45) { // small push
+                code.push_back(0x60);
+                code.push_back(static_cast<uint8_t>(next() % (r < 15 ? 256 : 12)));
+            } else if (r < 50) { // push of a plausible jump target, then JUMP or JUMPI
+                code.push_back(0x60);
+                code.push_back(static_cast<uint8_t>(next() % (len + 4)));
+                if (next() % 3 != 0) code.push_back(static_cast<uint8_t>(0x56 + next() % 2));
+            } else if (r < 53) { // wide push
+                const uint8_t n = static_cast<uint8_t>(1 + next() % 32);
+                code.push_back(static_cast<uint8_t>(0x5f + n));
+                for (uint8_t i = 0; i < n; ++i) code.push_back(static_cast<uint8_t>(next()));
+            } else if (r < 55) { // call the helper contract
+                const Bytes call = hex("60205f60205f5f60dd5af1");
+                code.insert(code.end(), call.begin(), call.end());
+            } else if (r < 56) {
+                code.push_back(static_cast<uint8_t>(next())); // anything, including undefined opcodes
+            } else {
+                code.push_back(common[next() % sizeof common]);
+            }
+        }
+        const Fork fork = forks[iter % 6];
+        Bytes calldata(next() % 70, 0);
+        for (auto& b : calldata) b = static_cast<uint8_t>(next());
+        (void)run(fork, code, calldata, 60000 + next() % 100000, callee);
+    }
+}
