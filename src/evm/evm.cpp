@@ -68,10 +68,34 @@ DepthSlot::~DepthSlot() {
     std::free(mem);
 }
 
+namespace {
+
+// Thread-local slab of depth slots: a new Evm reuses the stacks and frame memory of
+// earlier ones instead of allocating (and page-faulting) fresh ones.
+struct SlotPool {
+    std::vector<std::unique_ptr<DepthSlot>> free;
+};
+SlotPool& slot_pool() {
+    static thread_local SlotPool pool;
+    return pool;
+}
+constexpr size_t kMaxPooledSlots = 1100;
+constexpr uint64_t kMaxPooledMemory = 1u << 20; // larger frame memories are released
+
+} // namespace
+
 DepthSlot& Evm::depth_slot(uint32_t depth) {
     if (depth >= slots_.size()) [[unlikely]] slots_.resize(static_cast<size_t>(depth) + 1);
     auto& p = slots_[depth];
-    if (!p) [[unlikely]] p = std::make_unique<DepthSlot>();
+    if (!p) [[unlikely]] {
+        SlotPool& pool = slot_pool();
+        if (!pool.free.empty()) {
+            p = std::move(pool.free.back());
+            pool.free.pop_back();
+        } else {
+            p = std::make_unique<DepthSlot>();
+        }
+    }
     return *p;
 }
 
@@ -79,19 +103,32 @@ DepthSlot& Evm::depth_slot(uint32_t depth) {
 
 Evm::Evm(State& st, Fork fk) : state(st), fork(fk) {
     state.fork = fk;
-    if (fork >= Fork::Berlin) {
+    if (fork >= Fork::Berlin && !state.precompile_accounts_ready) {
+        state.precompile_accounts.clear();
         Address a;
         for (int i = 1; i <= 0x11; ++i) {
             a.b[19] = static_cast<uint8_t>(i);
-            if (precompiles::is_precompile(fork, a.b)) precompile_accounts_.push_back(&state.get(a));
+            if (precompiles::is_precompile(fork, a.b)) state.precompile_accounts.push_back(&state.get(a));
         }
         a.b[19] = 0;
         a.b[18] = 1; // 0x100: P256VERIFY
-        if (precompiles::is_precompile(fork, a.b)) precompile_accounts_.push_back(&state.get(a));
+        if (precompiles::is_precompile(fork, a.b)) state.precompile_accounts.push_back(&state.get(a));
+        state.precompile_accounts_ready = true;
     }
 }
 
-Evm::~Evm() = default;
+Evm::~Evm() {
+    SlotPool& pool = slot_pool();
+    for (auto& p : slots_) {
+        if (!p || pool.free.size() >= kMaxPooledSlots) continue;
+        if (p->mem_cap > kMaxPooledMemory) {
+            std::free(p->mem);
+            p->mem = nullptr;
+            p->mem_cap = 0;
+        }
+        pool.free.push_back(std::move(p));
+    }
+}
 
 Hash256 Evm::get_block_hash(uint64_t number) const {
     if (block.block_hash != nullptr) return block.block_hash(block.block_hash_ctx, number);
@@ -468,7 +505,7 @@ TxResult Evm::transact(const Transaction& tx) {
 
     if (fork >= Fork::Berlin) {
         state.prewarm_account(sender);
-        for (Account* p : precompile_accounts_) state.prewarm_account(*p);
+        for (Account* p : state.precompile_accounts) state.prewarm_account(*p);
         for (const auto& e : tx.access_list) {
             Account& a = state.get(e.address);
             state.prewarm_account(a);

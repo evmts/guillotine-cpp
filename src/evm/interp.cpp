@@ -5,6 +5,7 @@
 // are checked once per basic block, static jumps are pre-resolved, and common opcode
 // sequences run as single superinstructions. Opcode semantics are written once as
 // templates and instantiated for both tiers.
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -29,6 +30,19 @@ namespace {
 #define ARGS const Item* ip, u256* sp, int64_t gas, Frame* f, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3
 #define PASS ip, sp, gas, f, t0, t1, t2, t3
 
+#ifdef GUILLOTINE_OPSTATS
+// Executed-opcode n-gram counters (Tier 0 only), used to choose superinstructions.
+uint32_t* g_trigrams = nullptr; // [a][b][c] -> count
+uint64_t g_opcount = 0;
+uint32_t g_prev = 0;            // the previous two opcodes
+inline void opstats_record(uint8_t opcode) {
+    if (g_trigrams == nullptr) g_trigrams = static_cast<uint32_t*>(std::calloc(1u << 24, sizeof(uint32_t)));
+    g_prev = ((g_prev << 8) | opcode) & 0xffffff;
+    ++g_trigrams[g_prev];
+    ++g_opcount;
+}
+#endif
+
 struct T0 {
     static constexpr bool tier0 = true;
 };
@@ -41,8 +55,16 @@ struct T1 {
 constexpr uint64_t kMemLimit = 1ULL << 32;
 
 // Tier promotion policy.
-constexpr uint32_t kTier1CallThreshold = 2; // calls of the same code that stay in Tier 0
-constexpr uint32_t kTier1BackedgeThreshold = 4; // taken backward jumps in one Tier 0 frame
+// Tier promotion policy. Analysis costs time proportional to the code size, so the amount
+// of Tier 0 work that justifies it scales with the code size too.
+ALWAYS_INLINE uint32_t tier1_call_threshold(uint32_t code_size) noexcept {
+    const uint32_t scaled = code_size / 64;
+    return scaled < 4 ? 4 : scaled; // calls of the same code that stay in Tier 0
+}
+ALWAYS_INLINE uint32_t tier1_backedge_threshold(uint32_t code_size) noexcept {
+    const uint32_t scaled = code_size / 8;
+    return scaled < 32 ? 32 : scaled; // taken backward jumps in one Tier 0 frame
+}
 
 #define TOS (u256{t0, t1, t2, t3})
 #define SET(expr)                                                                                                      \
@@ -89,7 +111,16 @@ constexpr uint32_t kTier1BackedgeThreshold = 4; // taken backward jumps in one T
     } while (0)
 
 #define PC0 (reinterpret_cast<const uint8_t*>(ip))
-#define DISPATCH0() MUSTTAIL return static_cast<const Handler*>(f->tbl0)[*PC0](PASS)
+#ifdef GUILLOTINE_OPSTATS
+#define OPSTAT(opcode) opstats_record(opcode)
+#else
+#define OPSTAT(opcode) ((void)0)
+#endif
+#define DISPATCH0()                                                                                                    \
+    do {                                                                                                               \
+        OPSTAT(*PC0);                                                                                                  \
+        MUSTTAIL return static_cast<const Handler*>(f->tbl0)[*PC0](PASS);                                              \
+    } while (0)
 #define DISPATCH1() MUSTTAIL return ip->fn(PASS)
 
 // Tier 0 per-instruction checks: static gas, stack underflow, stack overflow.
@@ -317,9 +348,9 @@ template <class T, int N>
 PN void op_push(ARGS) {
     PRELUDE(op::PUSH0 + N, 0, 1);
     PUSH_SLOT();
-    if (N == 0) {
+    if constexpr (N == 0) {
         SET64(0);
-    } else if (N <= 8) {
+    } else if constexpr (N <= 8) {
         uint64_t v;
         std::memcpy(&v, PC0 + 1, 8);
         SET64(__builtin_bswap64(v) >> (64 - 8 * N));
@@ -883,7 +914,7 @@ PN void op_halt(ARGS) {
 #define T0_TAKE_JUMP(target)                                                                                           \
     do {                                                                                                               \
         const uint8_t* dst_ = f->code + (target);                                                                      \
-        if (dst_ <= PC0 && ++f->backedges >= kTier1BackedgeThreshold && f->evm->enable_tier1) [[unlikely]] {           \
+        if (dst_ <= PC0 && ++f->backedges >= f->backedge_limit) [[unlikely]] {                                         \
             const Program* p_ = ensure_program(f);                                                                     \
             ip = p_->items + (p_->jump_map[(target)] - 1);                                                             \
             DISPATCH1();                                                                                               \
@@ -1044,12 +1075,17 @@ PN void t1_iszero_jumpi(ARGS) {
 
 enum class Cmp { Lt, Gt, Eq };
 
-// LT/GT/EQ; PUSH target; JUMPI.
-template <Cmp C, bool Valid>
+template <Cmp C>
+ALWAYS_INLINE bool compare(const u256& a, const u256& b) noexcept {
+    return C == Cmp::Lt ? lt(a, b) : (C == Cmp::Gt ? gt(a, b) : a == b);
+}
+
+// LT/GT/EQ; [ISZERO;] PUSH target; JUMPI. Neg: the comparison is inverted by an ISZERO.
+template <Cmp C, bool Neg, bool Valid>
 PN void t1_cmp_jumpi(ARGS) {
     const u256 a = TOS;
     const u256 b = sp[-1];
-    const bool taken = C == Cmp::Lt ? lt(a, b) : (C == Cmp::Gt ? gt(a, b) : a == b);
+    const bool taken = compare<C>(a, b) != Neg;
     sp -= 2;
     LOAD();
     if (taken) {
@@ -1058,6 +1094,156 @@ PN void t1_cmp_jumpi(ARGS) {
         DISPATCH1();
     }
     ip += 2;
+    DISPATCH1();
+}
+
+// DUP1; PUSH imm64; LT/GT/EQ; PUSH target; JUMPI: the selector-dispatch idiom. The
+// stack is left unchanged.
+template <Cmp C, bool Valid>
+PN void t1_dup_push_cmp_jumpi(ARGS) {
+    const bool taken = compare<C>(u256{ip[1].u}, TOS);
+    if (taken) {
+        if (!Valid) FAIL(Status::BadJump);
+        ip = ip[2].target;
+        DISPATCH1();
+    }
+    ip += 3;
+    DISPATCH1();
+}
+
+// PUSH a; PUSH b (both fit 64 bits).
+PN void t1_push2(ARGS) {
+    SPILL();
+    sp[1] = u256{ip[1].u};
+    sp += 2;
+    SET64(ip[2].u);
+    ip += 3;
+    DISPATCH1();
+}
+
+// DUP1; PUSH imm64.
+PN void t1_dup1_push(ARGS) {
+    SPILL();
+    sp[1] = TOS;
+    sp += 2;
+    SET64(ip[1].u);
+    ip += 2;
+    DISPATCH1();
+}
+
+// PUSH x; SWAP1; SUB: top - x.
+PN void t1_push_swap1_sub(ARGS) {
+    SET(sub(TOS, u256{ip[1].u}));
+    ip += 2;
+    DISPATCH1();
+}
+
+// SWAP1; SUB: second - top.
+PN void t1_swap1_sub(ARGS) {
+    --sp;
+    SET(sub(*sp, TOS));
+    ip += 1;
+    DISPATCH1();
+}
+
+// SWAP1; POP: drops the second item.
+PN void t1_swap1_pop(ARGS) {
+    --sp;
+    ip += 1;
+    DISPATCH1();
+}
+
+// SWAP2; POP: the top replaces the third item.
+PN void t1_swap2_pop(ARGS) {
+    sp[-2] = TOS;
+    --sp;
+    LOAD();
+    ip += 1;
+    DISPATCH1();
+}
+
+// POP x N.
+template <int N>
+PN void t1_pop_n(ARGS) {
+    sp -= N;
+    LOAD();
+    ip += 1;
+    DISPATCH1();
+}
+
+// DUPn; ADD: top += the n-th item.
+template <int N>
+PN void t1_dup_add(ARGS) {
+    SET(add(TOS, sp[-(N - 1)]));
+    ip += 1;
+    DISPATCH1();
+}
+
+// DUP2; LT: the top becomes (second < top); the second item stays.
+PN void t1_dup2_lt(ARGS) {
+    SET64(static_cast<uint64_t>(lt(sp[-1], TOS)));
+    ip += 1;
+    DISPATCH1();
+}
+
+// DUP2; MSTORE: stores the top at the offset in the second item, which stays.
+PN void t1_dup2_mstore(ARGS) {
+    const u256 off = sp[-1];
+    if (!off.fits_u64() || off.w[0] > kMemLimit) [[unlikely]] FAIL(Status::OutOfGas);
+    const uint64_t o = off.w[0];
+    if (o + 32 > f->mem_size) [[unlikely]] {
+        gas = grow_memory(f, gas, o + 32);
+        if (gas < 0) [[unlikely]] FAIL(Status::OutOfGas);
+    }
+    TOS.to_be(f->mem + o);
+    --sp;
+    LOAD();
+    ip += 1;
+    DISPATCH1();
+}
+
+// PUSH offset; MSTORE with a constant offset.
+PN void t1_push_mstore(ARGS) {
+    const uint64_t o = ip[1].u;
+    if (o + 32 > f->mem_size) [[unlikely]] {
+        gas = grow_memory(f, gas, o + 32);
+        if (gas < 0) [[unlikely]] FAIL(Status::OutOfGas);
+    }
+    TOS.to_be(f->mem + o);
+    --sp;
+    LOAD();
+    ip += 2;
+    DISPATCH1();
+}
+
+// PUSH offset; MLOAD with a constant offset.
+PN void t1_push_mload(ARGS) {
+    const uint64_t o = ip[1].u;
+    if (o + 32 > f->mem_size) [[unlikely]] {
+        gas = grow_memory(f, gas, o + 32);
+        if (gas < 0) [[unlikely]] FAIL(Status::OutOfGas);
+    }
+    PUSH_SLOT();
+    SET(u256::from_be(f->mem + o));
+    ip += 2;
+    DISPATCH1();
+}
+
+// PUSH20 0xff..ff; AND: truncation to an address.
+PN void t1_and_mask160(ARGS) {
+    t2 &= 0xffffffffULL;
+    t3 = 0;
+    ip += 1;
+    DISPATCH1();
+}
+
+// PUSH <wide constant>; AND.
+PN void t1_push_and_wide(ARGS) {
+    t0 &= ip[1].u;
+    t1 &= ip[2].u;
+    t2 &= ip[3].u;
+    t3 &= ip[4].u;
+    ip += 5;
     DISPATCH1();
 }
 
@@ -1222,12 +1408,25 @@ struct Analyzer {
     const Tables& tbl;
     bool fusion;
 
-    std::vector<Item> items;
-    std::vector<uint32_t> jump_map;
+    // Scratch item buffer, reused across analyses on this thread. Sized for the worst case
+    // of three items per code byte, so emission never checks capacity.
+    struct Scratch {
+        Item* data = nullptr;
+        size_t cap = 0;
+        ~Scratch() { std::free(data); }
+    };
+    static Scratch& scratch() {
+        static thread_local Scratch s;
+        return s;
+    }
+    Item* items = nullptr;
+    uint32_t item_count = 0;
+    uint32_t* jump_map = nullptr; // owned by the resulting Program
     struct Fixup {
-        uint32_t item;   // index of the handler item; its immediate follows
+        uint32_t item;   // index of the handler item
         uint32_t target; // bytecode pc of the jump target
         Handler bad;     // handler to substitute when the target is not a JUMPDEST
+        uint32_t slot = 1; // offset of the target immediate from the handler item
     };
     std::vector<Fixup> fixups;
     uint32_t fused = 0;
@@ -1243,23 +1442,23 @@ struct Analyzer {
 
     Analyzer(const uint8_t* c, uint32_t n, Fork fork, bool fuse)
         : code(c), size(n), info(op_table(fork)), tbl(tables()), fusion(fuse) {
-        items.reserve(static_cast<size_t>(n) + 16);
-        jump_map.assign(n, 0);
+        Scratch& sc = scratch();
+        const size_t need = 3 * static_cast<size_t>(n) + 16;
+        if (sc.cap < need) {
+            std::free(sc.data);
+            sc.cap = need * 2;
+            sc.data = static_cast<Item*>(std::malloc(sizeof(Item) * sc.cap));
+        }
+        items = sc.data;
+        jump_map = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(n) + 1, sizeof(uint32_t)));
+        fixups.reserve(64);
     }
 
-    void emit(Handler h) {
-        Item it;
-        it.fn = h;
-        items.push_back(it);
-    }
-    void emit_u(uint64_t v) {
-        Item it;
-        it.u = v;
-        items.push_back(it);
-    }
+    ALWAYS_INLINE void emit(Handler h) { items[item_count++].fn = h; }
+    ALWAYS_INLINE void emit_u(uint64_t v) { items[item_count++].u = v; }
 
     void open_block() {
-        block_item = static_cast<uint32_t>(items.size());
+        block_item = item_count;
         emit(t1_block);
         emit_u(0);
         open = true;
@@ -1295,7 +1494,7 @@ struct Analyzer {
 
     void emit_static_jump(Handler good, Handler bad, const u256& target) {
         const uint32_t pc = (target.fits_u64() && target.w[0] < size) ? static_cast<uint32_t>(target.w[0]) : UINT32_MAX;
-        fixups.push_back({static_cast<uint32_t>(items.size()), pc, bad});
+        fixups.push_back({item_count, pc, bad, 1});
         emit(good);
         emit_u(0);
         ++fused;
@@ -1319,13 +1518,261 @@ struct Analyzer {
         }
     }
 
+    // Opcode at pc, or STOP past the end (never a fusion candidate).
+    uint8_t at(uint32_t pc) const { return pc < size ? code[pc] : 0; }
+
+    // Decodes a PUSH0..PUSH32 at pc. Returns the instruction length, or 0 when the opcode
+    // at pc is not a PUSH defined at this fork.
+    uint32_t push_at(uint32_t pc, u256& value) const {
+        if (pc >= size) return 0;
+        const uint8_t o = code[pc];
+        if (o < op::PUSH0 || o > op::PUSH32 || !defined(o)) return 0;
+        const uint32_t n = static_cast<uint32_t>(o - op::PUSH0);
+        value = n == 0 ? u256{} : u256::from_be_partial(code + pc + 1, n); // padding makes the read safe
+        return 1 + n;
+    }
+
+    // True when a PUSH followed by `next` is emitted as one superinstruction, so the PUSH
+    // should not be paired with whatever precedes it.
+    bool push_fuses_with(uint8_t next, uint32_t after) const {
+        if (!defined(next)) return false;
+        switch (next) {
+        case op::JUMP:
+        case op::JUMPI:
+        case op::MSTORE:
+        case op::MLOAD: return true;
+        case op::SWAP1: return at(after) == op::SUB;
+        default: return push_op_handler(next) != nullptr;
+        }
+    }
+
+    void emit_cmp_jump(uint8_t cmp, bool neg, const u256& target) {
+        switch (cmp) {
+        case op::LT:
+            if (neg) emit_static_jump(t1_cmp_jumpi<Cmp::Lt, true, true>, t1_cmp_jumpi<Cmp::Lt, true, false>, target);
+            else emit_static_jump(t1_cmp_jumpi<Cmp::Lt, false, true>, t1_cmp_jumpi<Cmp::Lt, false, false>, target);
+            break;
+        case op::GT:
+            if (neg) emit_static_jump(t1_cmp_jumpi<Cmp::Gt, true, true>, t1_cmp_jumpi<Cmp::Gt, true, false>, target);
+            else emit_static_jump(t1_cmp_jumpi<Cmp::Gt, false, true>, t1_cmp_jumpi<Cmp::Gt, false, false>, target);
+            break;
+        default:
+            if (neg) emit_static_jump(t1_cmp_jumpi<Cmp::Eq, true, true>, t1_cmp_jumpi<Cmp::Eq, true, false>, target);
+            else emit_static_jump(t1_cmp_jumpi<Cmp::Eq, false, true>, t1_cmp_jumpi<Cmp::Eq, false, false>, target);
+            break;
+        }
+    }
+
+    // Tries to emit a superinstruction starting at pc. Returns the number of bytecode bytes
+    // consumed, or 0 when no pattern matches. Sets `ends_block` / `reopen` for sequences
+    // that end in a jump.
+    uint32_t fuse(uint32_t pc, bool& ends_block, bool& reopen) {
+        const uint8_t o = code[pc];
+        u256 v;
+
+        if (const uint32_t len = push_at(pc, v)) {
+            const uint32_t npc = pc + len;
+            const uint8_t next = at(npc);
+            if (npc >= size || !defined(next)) return 0;
+            if (next == op::JUMP) {
+                account(o);
+                account(next);
+                emit_static_jump(t1_jump_static, t1_bad_jump, v);
+                ends_block = true;
+                return len + 1;
+            }
+            if (next == op::JUMPI) {
+                account(o);
+                account(next);
+                emit_static_jump(t1_jumpi_static<true>, t1_jumpi_static<false>, v);
+                ends_block = reopen = true;
+                return len + 1;
+            }
+            if (next == op::AND && !v.fits_u64()) {
+                account(o);
+                account(next);
+                if (v == u256{~0ULL, ~0ULL, 0xffffffffULL, 0}) {
+                    emit(t1_and_mask160);
+                } else {
+                    emit(t1_push_and_wide);
+                    emit_u(v.w[0]);
+                    emit_u(v.w[1]);
+                    emit_u(v.w[2]);
+                    emit_u(v.w[3]);
+                }
+                ++fused;
+                return len + 1;
+            }
+            if (!v.fits_u64()) return 0;
+            if (next == op::SWAP1 && at(npc + 1) == op::SUB) {
+                account(o);
+                account(op::SWAP1);
+                account(op::SUB);
+                emit(t1_push_swap1_sub);
+                emit_u(v.w[0]);
+                ++fused;
+                return len + 2;
+            }
+            if ((next == op::MSTORE || next == op::MLOAD) && v.w[0] <= kMemLimit) {
+                account(o);
+                account(next);
+                emit(next == op::MSTORE ? t1_push_mstore : t1_push_mload);
+                emit_u(v.w[0]);
+                ++fused;
+                return len + 1;
+            }
+            if (Handler h = push_op_handler(next)) {
+                account(o);
+                account(next);
+                emit(h);
+                emit_u(v.w[0]);
+                ++fused;
+                return len + 1;
+            }
+            // PUSH a; PUSH b, unless the second PUSH starts a better superinstruction.
+            u256 v2;
+            if (const uint32_t len2 = push_at(npc, v2)) {
+                const uint32_t after = npc + len2;
+                if (v2.fits_u64() && !push_fuses_with(at(after), after + 1)) {
+                    account(o);
+                    account(next);
+                    emit(t1_push2);
+                    emit_u(v.w[0]);
+                    emit_u(v2.w[0]);
+                    ++fused;
+                    return len + len2;
+                }
+            }
+            return 0;
+        }
+
+        switch (o) {
+        case op::ISZERO:
+        case op::LT:
+        case op::GT:
+        case op::EQ: {
+            // <cmp>; [ISZERO;] PUSH target; JUMPI
+            uint32_t q = pc + 1;
+            bool neg = false;
+            if (at(q) == op::ISZERO) {
+                neg = true;
+                ++q;
+            }
+            const uint32_t len = push_at(q, v);
+            if (len == 0 || at(q + len) != op::JUMPI) return 0;
+            account(o);
+            if (neg) account(op::ISZERO);
+            account(code[q]);
+            account(op::JUMPI);
+            if (o == op::ISZERO) {
+                // ISZERO ISZERO is "non-zero": the plain conditional jump.
+                if (neg) emit_static_jump(t1_jumpi_static<true>, t1_jumpi_static<false>, v);
+                else emit_static_jump(t1_iszero_jumpi<true>, t1_iszero_jumpi<false>, v);
+            } else {
+                emit_cmp_jump(o, neg, v);
+            }
+            ends_block = reopen = true;
+            return q + len + 1 - pc;
+        }
+        case op::DUP1: {
+            const uint32_t len = push_at(pc + 1, v);
+            if (len == 0 || !v.fits_u64()) return 0;
+            const uint32_t cpc = pc + 1 + len;
+            const uint8_t cmp = at(cpc);
+            // DUP1; PUSH v; <cmp>; PUSH target; JUMPI
+            if (cmp == op::EQ || cmp == op::LT || cmp == op::GT) {
+                u256 target;
+                const uint32_t tlen = push_at(cpc + 1, target);
+                if (tlen != 0 && at(cpc + 1 + tlen) == op::JUMPI) {
+                    account(o);
+                    account(code[pc + 1]);
+                    account(cmp);
+                    account(code[cpc + 1]);
+                    account(op::JUMPI);
+                    const uint32_t tpc =
+                        (target.fits_u64() && target.w[0] < size) ? static_cast<uint32_t>(target.w[0]) : UINT32_MAX;
+                    Handler good, bad;
+                    if (cmp == op::EQ) {
+                        good = t1_dup_push_cmp_jumpi<Cmp::Eq, true>;
+                        bad = t1_dup_push_cmp_jumpi<Cmp::Eq, false>;
+                    } else if (cmp == op::LT) {
+                        good = t1_dup_push_cmp_jumpi<Cmp::Lt, true>;
+                        bad = t1_dup_push_cmp_jumpi<Cmp::Lt, false>;
+                    } else {
+                        good = t1_dup_push_cmp_jumpi<Cmp::Gt, true>;
+                        bad = t1_dup_push_cmp_jumpi<Cmp::Gt, false>;
+                    }
+                    fixups.push_back({item_count, tpc, bad, 2});
+                    emit(good);
+                    emit_u(v.w[0]);
+                    emit_u(0);
+                    ++fused;
+                    ends_block = reopen = true;
+                    return cpc + 1 + tlen + 1 - pc;
+                }
+            }
+            if (push_fuses_with(cmp, cpc + 1)) return 0;
+            account(o);
+            account(code[pc + 1]);
+            emit(t1_dup1_push);
+            emit_u(v.w[0]);
+            ++fused;
+            return 1 + len;
+        }
+        case op::DUP2: {
+            const uint8_t next = at(pc + 1);
+            Handler h = next == op::MSTORE ? t1_dup2_mstore
+                        : next == op::ADD ? t1_dup_add<2>
+                        : next == op::LT  ? t1_dup2_lt
+                                          : nullptr;
+            if (h == nullptr) return 0;
+            account(o);
+            account(next);
+            emit(h);
+            ++fused;
+            return 2;
+        }
+        case op::DUP3:
+            if (at(pc + 1) != op::ADD) return 0;
+            account(o);
+            account(op::ADD);
+            emit(t1_dup_add<3>);
+            ++fused;
+            return 2;
+        case op::SWAP1: {
+            const uint8_t next = at(pc + 1);
+            if (next != op::SUB && next != op::POP) return 0;
+            account(o);
+            account(next);
+            emit(next == op::SUB ? t1_swap1_sub : t1_swap1_pop);
+            ++fused;
+            return 2;
+        }
+        case op::SWAP2:
+            if (at(pc + 1) != op::POP) return 0;
+            account(o);
+            account(op::POP);
+            emit(t1_swap2_pop);
+            ++fused;
+            return 2;
+        case op::POP: {
+            uint32_t n = 1;
+            while (n < 4 && at(pc + n) == op::POP) ++n;
+            if (n == 1) return 0;
+            for (uint32_t i = 0; i < n; ++i) account(op::POP);
+            emit(n == 2 ? t1_pop_n<2> : (n == 3 ? t1_pop_n<3> : t1_pop_n<4>));
+            ++fused;
+            return n;
+        }
+        default: return 0;
+        }
+    }
+
     Program* run() {
         open_block();
         uint32_t pc = 0;
         while (pc < size) {
             const uint8_t o = code[pc];
-            const bool is_push = o >= op::PUSH1 && o <= op::PUSH32;
-            const uint32_t push_len = is_push ? static_cast<uint32_t>(o - op::PUSH0) : 0;
 
             if (o == op::JUMPDEST) {
                 // A JUMPDEST starts a block; an empty open block is reused for it.
@@ -1339,7 +1786,7 @@ struct Analyzer {
                 continue;
             }
             if (!open) { // unreachable code after a terminator
-                pc += 1 + push_len;
+                pc += (o >= op::PUSH1 && o <= op::PUSH32) ? 1 + static_cast<uint32_t>(o - op::PUSH0) : 1;
                 continue;
             }
             // Keep the block's static gas within 32 bits: split oversized straight-line code.
@@ -1354,38 +1801,22 @@ struct Analyzer {
                 continue;
             }
 
-            if (is_push || o == op::PUSH0) {
-                const u256 value = push_len == 0 ? u256{} : u256::from_be_partial(code + pc + 1, push_len);
-                const uint32_t next_pc = pc + 1 + push_len;
-                const uint8_t next = code[next_pc]; // padding makes this read safe
-                account(o);
-                if (fusion && next_pc < size && defined(next)) {
-                    if (next == op::JUMP) {
-                        account(next);
-                        emit_static_jump(t1_jump_static, t1_bad_jump, value);
+            if (fusion) {
+                bool ends_block = false, reopen = false;
+                if (const uint32_t used = fuse(pc, ends_block, reopen)) {
+                    if (ends_block) {
                         close_block();
-                        pc = next_pc + 1;
-                        continue;
+                        if (reopen) open_block();
                     }
-                    if (next == op::JUMPI) {
-                        account(next);
-                        emit_static_jump(t1_jumpi_static<true>, t1_jumpi_static<false>, value);
-                        close_block();
-                        open_block();
-                        pc = next_pc + 1;
-                        continue;
-                    }
-                    if (value.fits_u64()) {
-                        if (Handler h = push_op_handler(next)) {
-                            account(next);
-                            emit(h);
-                            emit_u(value.w[0]);
-                            ++fused;
-                            pc = next_pc + 1;
-                            continue;
-                        }
-                    }
+                    pc += used;
+                    continue;
                 }
+            }
+
+            if (o >= op::PUSH0 && o <= op::PUSH32) {
+                u256 value;
+                const uint32_t len = push_at(pc, value);
+                account(o);
                 if (value.fits_u64()) {
                     emit(t1_push_small);
                     emit_u(value.w[0]);
@@ -1396,39 +1827,8 @@ struct Analyzer {
                     emit_u(value.w[2]);
                     emit_u(value.w[3]);
                 }
-                pc = next_pc;
+                pc += len;
                 continue;
-            }
-
-            // <ISZERO|LT|GT|EQ>; PUSH target; JUMPI.
-            if (fusion && (o == op::ISZERO || o == op::LT || o == op::GT || o == op::EQ)) {
-                const uint8_t p = code[pc + 1];
-                if (p >= op::PUSH1 && p <= op::PUSH32) {
-                    const uint32_t n = static_cast<uint32_t>(p - op::PUSH0);
-                    const uint32_t jpc = pc + 2 + n;
-                    if (jpc < size && code[jpc] == op::JUMPI) {
-                        const u256 target = u256::from_be_partial(code + pc + 2, n);
-                        account(o);
-                        account(p);
-                        account(op::JUMPI);
-                        switch (o) {
-                        case op::ISZERO: emit_static_jump(t1_iszero_jumpi<true>, t1_iszero_jumpi<false>, target); break;
-                        case op::LT:
-                            emit_static_jump(t1_cmp_jumpi<Cmp::Lt, true>, t1_cmp_jumpi<Cmp::Lt, false>, target);
-                            break;
-                        case op::GT:
-                            emit_static_jump(t1_cmp_jumpi<Cmp::Gt, true>, t1_cmp_jumpi<Cmp::Gt, false>, target);
-                            break;
-                        default:
-                            emit_static_jump(t1_cmp_jumpi<Cmp::Eq, true>, t1_cmp_jumpi<Cmp::Eq, false>, target);
-                            break;
-                        }
-                        close_block();
-                        open_block();
-                        pc = jpc + 1;
-                        continue;
-                    }
-                }
             }
 
             account(o);
@@ -1476,16 +1876,15 @@ struct Analyzer {
         close_block();
 
         auto* p = new Program;
-        p->item_count = static_cast<uint32_t>(items.size());
-        p->items = static_cast<Item*>(std::malloc(sizeof(Item) * items.size()));
-        std::memcpy(p->items, items.data(), sizeof(Item) * items.size());
+        p->item_count = item_count;
+        p->items = static_cast<Item*>(std::malloc(sizeof(Item) * item_count));
+        std::memcpy(p->items, items, sizeof(Item) * item_count);
         p->code_size = size;
-        p->jump_map = static_cast<uint32_t*>(std::malloc(sizeof(uint32_t) * (static_cast<size_t>(size) + 1)));
-        if (size != 0) std::memcpy(p->jump_map, jump_map.data(), sizeof(uint32_t) * size);
+        p->jump_map = jump_map;
         p->fused = fused;
         for (const Fixup& fx : fixups) {
             const uint32_t idx = fx.target < size ? jump_map[fx.target] : 0;
-            if (idx != 0) p->items[fx.item + 1].target = p->items + (idx - 1);
+            if (idx != 0) p->items[fx.item + fx.slot].target = p->items + (idx - 1);
             else p->items[fx.item].fn = fx.bad;
         }
         return p;
@@ -1497,6 +1896,22 @@ struct Analyzer {
 Program* analyze(const uint8_t* code, uint32_t size, Fork fork, bool fusion) {
     Analyzer a(code, size, fork, fusion);
     return a.run();
+}
+
+void opstats_dump(std::FILE* out) {
+#ifdef GUILLOTINE_OPSTATS
+    if (g_trigrams == nullptr) return;
+    std::fprintf(out, "{\"total\":%llu,\"trigrams\":[", static_cast<unsigned long long>(g_opcount));
+    bool first = true;
+    for (uint32_t i = 0; i < (1u << 24); ++i) {
+        if (g_trigrams[i] == 0) continue;
+        std::fprintf(out, "%s[%u,%u]", first ? "" : ",", i, g_trigrams[i]);
+        first = false;
+    }
+    std::fprintf(out, "]}\n");
+#else
+    (void)out;
+#endif
 }
 
 void destroy_program(Program* p) noexcept {
@@ -1518,11 +1933,14 @@ void run_frame(Frame& f) {
     const Evm& evm = *f.evm;
     if (evm.enable_tier1) {
         const bool cached = c->program != nullptr && c->program_fork == f.fork;
-        if (cached || evm.eager_tier1 || ++c->calls > kTier1CallThreshold) {
+        if (cached || evm.eager_tier1 || ++c->calls > tier1_call_threshold(c->size)) {
             const Program* p = ensure_program(&f);
             p->items[0].fn(p->items, sp, f.gas, &f, 0, 0, 0, 0);
             return;
         }
+        f.backedge_limit = tier1_backedge_threshold(c->size);
+    } else {
+        f.backedge_limit = UINT32_MAX;
     }
     tbl.t0[fk][f.code[0]](reinterpret_cast<const Item*>(f.code), sp, f.gas, &f, 0, 0, 0, 0);
 }

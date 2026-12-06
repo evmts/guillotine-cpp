@@ -2,6 +2,7 @@
 // and transaction processing for Frontier through Osaka.
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -188,6 +189,7 @@ struct Frame {
     uint32_t code_size;
     uint32_t depth;
     uint32_t backedges;
+    uint32_t backedge_limit; // taken backward jumps before a Tier 0 frame promotes
     Fork fork;
     Status status;
     bool is_static;
@@ -240,11 +242,14 @@ private:
     int64_t apply_authorizations(const Transaction& tx);
 
     std::vector<std::unique_ptr<DepthSlot>> slots_;
-    std::vector<Account*> precompile_accounts_; // warmed at the start of every transaction (EIP-2929)
+
 };
 
 // Runs a prepared frame to completion (interp.cpp).
 void run_frame(Frame& f);
+
+// Writes executed-opcode trigram counts as JSON; empty unless built with GUILLOTINE_OPSTATS.
+void opstats_dump(std::FILE* out);
 
 // Address derivation.
 Address create_address(const Address& sender, uint64_t nonce) noexcept;

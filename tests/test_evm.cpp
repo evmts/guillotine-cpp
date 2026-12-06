@@ -293,7 +293,7 @@ TEST_CASE(evm_tiers_agree_on_random_programs) {
                               0x51, 0x52, 0x53, 0x54, 0x55, 0x58, 0x59, 0x5a, 0x5b, 0x5b, 0x5c, 0x5d, 0x5f, 0x80,
                               0x81, 0x82, 0x90, 0x91, 0xa0, 0xa1, 0x5b, 0x56, 0x57, 0x37, 0x39, 0x5e, 0x1e, 0x0b};
     const Bytes callee = hex("5f35600101" "5f5260205ff3");
-    for (int iter = 0; iter < 4000; ++iter) {
+    for (int iter = 0; iter < 12000; ++iter) {
         Bytes code;
         const size_t len = 8 + next() % 120;
         std::vector<size_t> dests;
@@ -313,11 +313,58 @@ TEST_CASE(evm_tiers_agree_on_random_programs) {
             } else if (r < 55) { // call the helper contract
                 const Bytes call = hex("60205f60205f5f60dd5af1");
                 code.insert(code.end(), call.begin(), call.end());
+            } else if (r < 75) { // an idiom the Tier 1 analyzer fuses into one superinstruction
+                static const char* idioms[] = {
+                    "8110",         // DUP2 LT
+                    "8152",         // DUP2 MSTORE
+                    "8101",         // DUP2 ADD
+                    "8201",         // DUP3 ADD
+                    "9003",         // SWAP1 SUB
+                    "9050",         // SWAP1 POP
+                    "9150",         // SWAP2 POP
+                    "5050",         // POP POP
+                    "505050",       // POP POP POP
+                    "50505050",     // POP x 4
+                    "6007" "9003",  // PUSH SWAP1 SUB
+                    "6003" "6009",  // PUSH PUSH
+                    "8060" "05",    // DUP1 PUSH
+                    "6020" "52",    // PUSH MSTORE
+                    "6040" "51",    // PUSH MLOAD
+                    "5f52",         // PUSH0 MSTORE
+                    "73ffffffffffffffffffffffffffffffffffffffff16", // PUSH20 mask; AND
+                    "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00ff16", // wide AND
+                    "600301", "600203", "600302", "600704", "60ff16", "600117", "600518", "60031b", "60021c",
+                    "600510", "600511", "600514", // PUSH; arithmetic / comparison
+                    "1515",         // ISZERO ISZERO
+                };
+                const Bytes idiom = hex(idioms[next() % (sizeof idioms / sizeof idioms[0])]);
+                code.insert(code.end(), idiom.begin(), idiom.end());
+                if (next() % 4 == 0) { // ... followed by a conditional jump to a plausible target
+                    static const char* cmps[] = {"10", "11", "14", "15", "1015", "1115", "1415", "1515", ""};
+                    const Bytes cmp = hex(cmps[next() % 9]);
+                    code.insert(code.end(), cmp.begin(), cmp.end());
+                    code.push_back(0x60);
+                    code.push_back(static_cast<uint8_t>(next() % (len + 4)));
+                    code.push_back(0x57);
+                }
+            } else if (r < 78) { // selector dispatch: DUP1 PUSH <cmp> PUSH target JUMPI
+                code.push_back(0x80);
+                code.push_back(0x60);
+                code.push_back(static_cast<uint8_t>(next() % 4));
+                code.push_back(static_cast<uint8_t>(next() % 3 == 0 ? 0x14 : (next() % 2 ? 0x10 : 0x11)));
+                code.push_back(0x60);
+                code.push_back(static_cast<uint8_t>(next() % (len + 4)));
+                code.push_back(0x57);
             } else if (r < 56) {
                 code.push_back(static_cast<uint8_t>(next())); // anything, including undefined opcodes
             } else {
                 code.push_back(common[next() % sizeof common]);
             }
+        }
+        // Epilogue: make the final stack observable by storing its top two items.
+        if (iter % 2 == 0) {
+            const Bytes tail = hex("5b" "5f55" "600155" "00");
+            code.insert(code.end(), tail.begin(), tail.end());
         }
         const Fork fork = forks[iter % 6];
         Bytes calldata(next() % 70, 0);

@@ -16,90 +16,97 @@ constexpr uint64_t kRC[24] = {
 
 [[gnu::always_inline]] inline uint64_t rol(uint64_t x, int s) noexcept { return (x << s) | (x >> (64 - s)); }
 
-// Fully unrolled Keccak-f[1600] on 25 scalar lanes.
+// One Keccak-f[1600] round, written row by row: each output row needs only five rotated
+// lanes live at a time, so the whole round stays in registers with the state in memory.
+// `c` holds the column parities of `in`; the parities of `out` are returned for the next
+// round, which removes the separate theta pass.
+struct Parity {
+    uint64_t c0, c1, c2, c3, c4;
+};
+
+[[gnu::always_inline]] inline Parity round(const uint64_t* in, uint64_t* out, Parity c, uint64_t rc) noexcept {
+    const uint64_t d0 = c.c4 ^ rol(c.c1, 1);
+    const uint64_t d1 = c.c0 ^ rol(c.c2, 1);
+    const uint64_t d2 = c.c1 ^ rol(c.c3, 1);
+    const uint64_t d3 = c.c2 ^ rol(c.c4, 1);
+    const uint64_t d4 = c.c3 ^ rol(c.c0, 1);
+    Parity n{0, 0, 0, 0, 0};
+    uint64_t b0, b1, b2, b3, b4, v;
+
+#define KECCAK_ROW(row, s0, r0, s1, r1, s2, r2, s3, r3, s4, r4, iota)                                                  \
+    b0 = (r0) == 0 ? (in[s0] ^ d0) : rol(in[s0] ^ d0, (r0) == 0 ? 1 : (r0));                                           \
+    b1 = rol(in[s1] ^ d1, r1);                                                                                         \
+    b2 = rol(in[s2] ^ d2, r2);                                                                                         \
+    b3 = rol(in[s3] ^ d3, r3);                                                                                         \
+    b4 = rol(in[s4] ^ d4, r4);                                                                                         \
+    v = b0 ^ (~b1 & b2) ^ (iota);                                                                                      \
+    out[(row)*5 + 0] = v;                                                                                              \
+    n.c0 ^= v;                                                                                                         \
+    v = b1 ^ (~b2 & b3);                                                                                               \
+    out[(row)*5 + 1] = v;                                                                                              \
+    n.c1 ^= v;                                                                                                         \
+    v = b2 ^ (~b3 & b4);                                                                                               \
+    out[(row)*5 + 2] = v;                                                                                              \
+    n.c2 ^= v;                                                                                                         \
+    v = b3 ^ (~b4 & b0);                                                                                               \
+    out[(row)*5 + 3] = v;                                                                                              \
+    n.c3 ^= v;                                                                                                         \
+    v = b4 ^ (~b0 & b1);                                                                                               \
+    out[(row)*5 + 4] = v;                                                                                              \
+    n.c4 ^= v;
+
+    // Output lane (x, y) takes input lane ((x + 3y) mod 5, x), rotated by that lane's rho offset.
+    // Column x of every output row reads input column (x + 3y) mod 5, hence the d index below
+    // is matched by listing sources in output-column order with their own column's d.
+    // Row 0: sources (0,0) (1,1) (2,2) (3,3) (4,4)
+    KECCAK_ROW(0, 0, 0, 6, 44, 12, 43, 18, 21, 24, 14, rc)
+#undef KECCAK_ROW
+
+    // Rows 1..4 read columns in a rotated order, so each lane pairs with a different d.
+#define KECCAK_ROW_D(row, s0, e0, r0, s1, e1, r1, s2, e2, r2, s3, e3, r3, s4, e4, r4)                                  \
+    b0 = rol(in[s0] ^ e0, r0);                                                                                         \
+    b1 = rol(in[s1] ^ e1, r1);                                                                                         \
+    b2 = rol(in[s2] ^ e2, r2);                                                                                         \
+    b3 = rol(in[s3] ^ e3, r3);                                                                                         \
+    b4 = rol(in[s4] ^ e4, r4);                                                                                         \
+    v = b0 ^ (~b1 & b2);                                                                                               \
+    out[(row)*5 + 0] = v;                                                                                              \
+    n.c0 ^= v;                                                                                                         \
+    v = b1 ^ (~b2 & b3);                                                                                               \
+    out[(row)*5 + 1] = v;                                                                                              \
+    n.c1 ^= v;                                                                                                         \
+    v = b2 ^ (~b3 & b4);                                                                                               \
+    out[(row)*5 + 2] = v;                                                                                              \
+    n.c2 ^= v;                                                                                                         \
+    v = b3 ^ (~b4 & b0);                                                                                               \
+    out[(row)*5 + 3] = v;                                                                                              \
+    n.c3 ^= v;                                                                                                         \
+    v = b4 ^ (~b0 & b1);                                                                                               \
+    out[(row)*5 + 4] = v;                                                                                              \
+    n.c4 ^= v;
+
+    // Row 1: sources (3,0) (4,1) (0,2) (1,3) (2,4)
+    KECCAK_ROW_D(1, 3, d3, 28, 9, d4, 20, 10, d0, 3, 16, d1, 45, 22, d2, 61)
+    // Row 2: sources (1,0) (2,1) (3,2) (4,3) (0,4)
+    KECCAK_ROW_D(2, 1, d1, 1, 7, d2, 6, 13, d3, 25, 19, d4, 8, 20, d0, 18)
+    // Row 3: sources (4,0) (0,1) (1,2) (2,3) (3,4)
+    KECCAK_ROW_D(3, 4, d4, 27, 5, d0, 36, 11, d1, 10, 17, d2, 15, 23, d3, 56)
+    // Row 4: sources (2,0) (3,1) (4,2) (0,3) (1,4)
+    KECCAK_ROW_D(4, 2, d2, 62, 8, d3, 55, 14, d4, 39, 15, d0, 41, 21, d1, 2)
+#undef KECCAK_ROW_D
+    return n;
+}
+
+// Keccak-f[1600]: 24 rounds, ping-ponging between the state and a scratch buffer.
 [[gnu::always_inline]] inline void keccakf(uint64_t s[25]) noexcept {
-    uint64_t a00 = s[0], a01 = s[1], a02 = s[2], a03 = s[3], a04 = s[4];
-    uint64_t a05 = s[5], a06 = s[6], a07 = s[7], a08 = s[8], a09 = s[9];
-    uint64_t a10 = s[10], a11 = s[11], a12 = s[12], a13 = s[13], a14 = s[14];
-    uint64_t a15 = s[15], a16 = s[16], a17 = s[17], a18 = s[18], a19 = s[19];
-    uint64_t a20 = s[20], a21 = s[21], a22 = s[22], a23 = s[23], a24 = s[24];
-
-    for (int r = 0; r < 24; ++r) {
-        // theta
-        const uint64_t c0 = a00 ^ a05 ^ a10 ^ a15 ^ a20;
-        const uint64_t c1 = a01 ^ a06 ^ a11 ^ a16 ^ a21;
-        const uint64_t c2 = a02 ^ a07 ^ a12 ^ a17 ^ a22;
-        const uint64_t c3 = a03 ^ a08 ^ a13 ^ a18 ^ a23;
-        const uint64_t c4 = a04 ^ a09 ^ a14 ^ a19 ^ a24;
-        const uint64_t d0 = c4 ^ rol(c1, 1);
-        const uint64_t d1 = c0 ^ rol(c2, 1);
-        const uint64_t d2 = c1 ^ rol(c3, 1);
-        const uint64_t d3 = c2 ^ rol(c4, 1);
-        const uint64_t d4 = c3 ^ rol(c0, 1);
-
-        // rho + pi: b[y][2x+3y] = rol(a[x][y] ^ d[x], rot[x][y])
-        const uint64_t b00 = a00 ^ d0;
-        const uint64_t b10 = rol(a01 ^ d1, 1);
-        const uint64_t b20 = rol(a02 ^ d2, 62);
-        const uint64_t b05 = rol(a03 ^ d3, 28);
-        const uint64_t b15 = rol(a04 ^ d4, 27);
-        const uint64_t b16 = rol(a05 ^ d0, 36);
-        const uint64_t b01 = rol(a06 ^ d1, 44);
-        const uint64_t b11 = rol(a07 ^ d2, 6);
-        const uint64_t b21 = rol(a08 ^ d3, 55);
-        const uint64_t b06 = rol(a09 ^ d4, 20);
-        const uint64_t b07 = rol(a10 ^ d0, 3);
-        const uint64_t b17 = rol(a11 ^ d1, 10);
-        const uint64_t b02 = rol(a12 ^ d2, 43);
-        const uint64_t b12 = rol(a13 ^ d3, 25);
-        const uint64_t b22 = rol(a14 ^ d4, 39);
-        const uint64_t b23 = rol(a15 ^ d0, 41);
-        const uint64_t b08 = rol(a16 ^ d1, 45);
-        const uint64_t b18 = rol(a17 ^ d2, 15);
-        const uint64_t b03 = rol(a18 ^ d3, 21);
-        const uint64_t b13 = rol(a19 ^ d4, 8);
-        const uint64_t b14 = rol(a20 ^ d0, 18);
-        const uint64_t b24 = rol(a21 ^ d1, 2);
-        const uint64_t b09 = rol(a22 ^ d2, 61);
-        const uint64_t b19 = rol(a23 ^ d3, 56);
-        const uint64_t b04 = rol(a24 ^ d4, 14);
-
-        // chi
-        a00 = b00 ^ (~b01 & b02);
-        a01 = b01 ^ (~b02 & b03);
-        a02 = b02 ^ (~b03 & b04);
-        a03 = b03 ^ (~b04 & b00);
-        a04 = b04 ^ (~b00 & b01);
-        a05 = b05 ^ (~b06 & b07);
-        a06 = b06 ^ (~b07 & b08);
-        a07 = b07 ^ (~b08 & b09);
-        a08 = b08 ^ (~b09 & b05);
-        a09 = b09 ^ (~b05 & b06);
-        a10 = b10 ^ (~b11 & b12);
-        a11 = b11 ^ (~b12 & b13);
-        a12 = b12 ^ (~b13 & b14);
-        a13 = b13 ^ (~b14 & b10);
-        a14 = b14 ^ (~b10 & b11);
-        a15 = b15 ^ (~b16 & b17);
-        a16 = b16 ^ (~b17 & b18);
-        a17 = b17 ^ (~b18 & b19);
-        a18 = b18 ^ (~b19 & b15);
-        a19 = b19 ^ (~b15 & b16);
-        a20 = b20 ^ (~b21 & b22);
-        a21 = b21 ^ (~b22 & b23);
-        a22 = b22 ^ (~b23 & b24);
-        a23 = b23 ^ (~b24 & b20);
-        a24 = b24 ^ (~b20 & b21);
-
-        // iota
-        a00 ^= kRC[r];
+    uint64_t t[25];
+    Parity c{s[0] ^ s[5] ^ s[10] ^ s[15] ^ s[20], s[1] ^ s[6] ^ s[11] ^ s[16] ^ s[21],
+             s[2] ^ s[7] ^ s[12] ^ s[17] ^ s[22], s[3] ^ s[8] ^ s[13] ^ s[18] ^ s[23],
+             s[4] ^ s[9] ^ s[14] ^ s[19] ^ s[24]};
+    for (int r = 0; r < 24; r += 2) {
+        c = round(s, t, c, kRC[r]);
+        c = round(t, s, c, kRC[r + 1]);
     }
-
-    s[0] = a00; s[1] = a01; s[2] = a02; s[3] = a03; s[4] = a04;
-    s[5] = a05; s[6] = a06; s[7] = a07; s[8] = a08; s[9] = a09;
-    s[10] = a10; s[11] = a11; s[12] = a12; s[13] = a13; s[14] = a14;
-    s[15] = a15; s[16] = a16; s[17] = a17; s[18] = a18; s[19] = a19;
-    s[20] = a20; s[21] = a21; s[22] = a22; s[23] = a23; s[24] = a24;
 }
 
 constexpr size_t kRate = 136;

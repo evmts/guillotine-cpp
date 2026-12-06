@@ -204,6 +204,9 @@ void run() {
         evm.block = block;
         evm.enable_fusion = !nofusion;
         evm.enable_tier1 = !tier0;
+        // Warm steady state measures pre-analyzed code: analyze on first execution. Cold
+        // runs start in Tier 0 and promote adaptively.
+        evm.eager_tier1 = !cold && !tier0;
     };
 
     struct Outcome {
@@ -238,6 +241,13 @@ void run() {
         return;
     }
     const uint64_t ref_gas = pre.gas_used;
+
+    if (const char* stats = std::getenv("GUILLOTINE_OPSTATS_OUT")) {
+        if (std::FILE* out = std::fopen(stats, "w")) {
+            opstats_dump(out);
+            std::fclose(out);
+        }
+    }
 
     const auto matches = [&](const Outcome& o) {
         return o.ok && o.gas_used == ref_gas && o.output_size == ref_output.size() &&

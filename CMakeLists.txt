@@ -19,6 +19,7 @@ endif()
 
 option(GUILLOTINE_NATIVE "Tune for the build machine (-march=native)" ON)
 option(GUILLOTINE_LTO "ThinLTO" ON)
+option(GUILLOTINE_OPSTATS "Count executed opcode n-grams in Tier 0 (profiling builds only)" OFF)
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-rtti)
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
@@ -28,6 +29,10 @@ endif()
 if(GUILLOTINE_LTO)
   add_compile_options(-flto=thin)
   add_link_options(-flto=thin -fuse-ld=lld)
+endif()
+
+if(GUILLOTINE_OPSTATS)
+  add_compile_definitions(GUILLOTINE_OPSTATS)
 endif()
 
 add_library(guillotine_precompiles STATIC)

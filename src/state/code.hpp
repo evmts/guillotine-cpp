@@ -23,7 +23,9 @@ struct Code {
     uint32_t size = 0;
     uint8_t* bytes = nullptr; // size + kPadding bytes
 
-    // Tier 0: JUMPDEST bitmap, valid for pcs below `jd_scanned` (always an instruction boundary).
+    // Tier 0: lazily built JUMPDEST bitmap. A set bit proves a valid JUMPDEST. Below
+    // `jd_scanned` (always an instruction boundary) the bitmap is complete: a clear bit
+    // there proves the pc is not a JUMPDEST.
     std::vector<uint64_t> jd_bits;
     uint32_t jd_scanned = 0;
 
@@ -68,9 +70,31 @@ struct Code {
         jd_scanned = pc;
     }
 
-    bool is_jumpdest(uint64_t target) noexcept {
-        if (target >= size) return false;
-        if (target >= jd_scanned) scan_through(static_cast<uint32_t>(target));
+    [[gnu::always_inline]] bool is_jumpdest(uint64_t target) noexcept {
+        if (target >= size) [[unlikely]] return false;
+        if (!jd_bits.empty() && ((jd_bits[target >> 6] >> (target & 63)) & 1)) [[likely]] return true;
+        return prove_jumpdest(static_cast<uint32_t>(target));
+    }
+
+    // Decides a jump target the bitmap does not yet cover, without scanning the code when
+    // possible. A 0x5b byte is PUSH data only if one of the 32 bytes before it is a PUSHn
+    // opcode byte long enough to reach it. When no such byte exists the target is a
+    // JUMPDEST whatever the instruction boundaries are; otherwise the bitmap is extended
+    // through the target by a linear scan.
+    [[gnu::noinline]] bool prove_jumpdest(uint32_t target) noexcept {
+        if (target < jd_scanned || bytes[target] != 0x5b) return false;
+        if (jd_bits.empty()) jd_bits.assign((size + 63) / 64 + 1, 0);
+        const uint32_t reach = target < 32 ? target : 32;
+        bool covered = false;
+        for (uint32_t k = 1; k <= reach; ++k) {
+            const uint8_t b = bytes[target - k];
+            covered |= (b >= 0x5f + k) & (b <= 0x7f);
+        }
+        if (!covered) {
+            jd_bits[target >> 6] |= 1ULL << (target & 63);
+            return true;
+        }
+        scan_through(target);
         return (jd_bits[target >> 6] >> (target & 63)) & 1;
     }
 

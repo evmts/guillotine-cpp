@@ -143,6 +143,10 @@ public:
     int64_t refund = 0;
     std::vector<LogEntry> logs;
     Bytes log_data;
+    // Records of the precompile addresses active at `fork`, warmed at the start of every
+    // transaction (EIP-2929). Filled once by the first Evm bound to this state.
+    std::vector<Account*> precompile_accounts;
+    bool precompile_accounts_ready = false;
 
     // ------------------------------------------------------------ accounts
 
