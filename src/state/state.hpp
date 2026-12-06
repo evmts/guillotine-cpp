@@ -4,7 +4,9 @@
 // Warmth, original values, transient storage, and per-transaction marks are stamped with
 // a transaction epoch, so starting a transaction clears them all by bumping one counter.
 #pragma once
+#include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <vector>
@@ -26,19 +28,18 @@ struct Slot {
 // Open-addressing slot table. Slots live in a dense vector; indexes stay valid as it grows.
 class SlotStore {
 public:
-    static uint64_t hash(const u256& k) noexcept {
-        uint64_t h = k.w[0] * 0x9E3779B97F4A7C15ULL;
-        h ^= (k.w[1] + 0x7F4A7C159E3779B9ULL) * 0xC2B2AE3D27D4EB4FULL;
-        h ^= (k.w[2] + 0x165667B19E3779F9ULL) * 0xD6E8FEB86659FD93ULL;
-        h ^= (k.w[3] + 0x27D4EB2F165667C5ULL) * 0xFF51AFD7ED558CCDULL;
-        return h ^ (h >> 29);
+    // One multiply: keys are keccak outputs or small integers, and the multiply-shift below
+    // takes its index from the high bits, which mixes both well.
+    [[gnu::always_inline]] static uint64_t hash(const u256& k) noexcept {
+        const uint64_t x = k.w[0] ^ std::rotl(k.w[1], 17) ^ std::rotl(k.w[2], 33) ^ std::rotl(k.w[3], 49);
+        return x * 0x9E3779B97F4A7C15ULL;
     }
 
     // Index of the slot for `key`, or -1.
     [[gnu::always_inline]] int64_t find(const u256& key) const noexcept {
         if (slots_.empty()) return -1;
         const uint64_t mask = index_.size() - 1;
-        for (uint64_t i = hash(key) & mask;; i = (i + 1) & mask) {
+        for (uint64_t i = hash(key) >> shift_;; i = (i + 1) & mask) {
             const uint32_t e = index_[i];
             if (e == 0) return -1;
             if (slots_[e - 1].key == key) return e - 1;
@@ -49,7 +50,7 @@ public:
     [[gnu::always_inline]] uint32_t get(const u256& key) {
         if (!index_.empty()) [[likely]] {
             const uint64_t mask = index_.size() - 1;
-            for (uint64_t i = hash(key) & mask;; i = (i + 1) & mask) {
+            for (uint64_t i = hash(key) >> shift_;; i = (i + 1) & mask) {
                 const uint32_t e = index_[i];
                 if (e == 0) break;
                 if (slots_[e - 1].key == key) return e - 1;
@@ -72,6 +73,7 @@ public:
     void swap(SlotStore& o) noexcept {
         slots_.swap(o.slots_);
         index_.swap(o.index_);
+        std::swap(shift_, o.shift_);
     }
 
 private:
@@ -84,18 +86,20 @@ private:
     }
     void place(const u256& key, uint32_t id) noexcept {
         const uint64_t mask = index_.size() - 1;
-        uint64_t i = hash(key) & mask;
+        uint64_t i = hash(key) >> shift_;
         while (index_[i] != 0) i = (i + 1) & mask;
         index_[i] = id;
     }
     void grow() {
         const size_t n = index_.empty() ? 16 : index_.size() * 2;
+        shift_ = static_cast<unsigned>(64 - std::countr_zero(n));
         index_.assign(n, 0);
         for (uint32_t i = 0; i < slots_.size(); ++i) place(slots_[i].key, i + 1);
     }
 
     std::vector<Slot> slots_;
-    std::vector<uint32_t> index_;
+    std::vector<uint32_t> index_; // power-of-two table of slot index + 1; 0 marks an empty cell
+    unsigned shift_ = 60;         // 64 - log2(index_.size())
 };
 
 struct Account {
@@ -208,7 +212,7 @@ public:
     [[gnu::always_inline]] bool warm_account(Account& a) {
         if (a.warm_epoch == epoch) [[likely]] return false;
         a.warm_epoch = epoch;
-        journal_.push_back({Kind::WarmAccount, 0, &a, {}});
+        journal_.push({Kind::WarmAccount, 0, &a, {}});
         return true;
     }
 
@@ -217,7 +221,7 @@ public:
         Slot& s = a.storage.at(idx);
         if (s.warm_epoch == epoch) [[likely]] return false;
         s.warm_epoch = epoch;
-        journal_.push_back({Kind::WarmSlot, idx, &a, {}});
+        journal_.push({Kind::WarmSlot, idx, &a, {}});
         return true;
     }
 
@@ -239,7 +243,7 @@ public:
     [[gnu::always_inline]] void set_storage(Account& a, uint32_t idx, const u256& value) {
         Slot& s = a.storage.at(idx);
         (void)original(s);
-        journal_.push_back({Kind::Storage, idx, &a, s.value});
+        journal_.push({Kind::Storage, idx, &a, s.value});
         s.value = value;
     }
 
@@ -261,7 +265,7 @@ public:
         const uint32_t idx = a.transient.get(key);
         Slot& s = a.transient.at(idx);
         const u256 prev = s.orig_epoch == epoch ? s.value : u256{};
-        journal_.push_back({Kind::Transient, idx, &a, prev});
+        journal_.push({Kind::Transient, idx, &a, prev});
         s.value = value;
         s.orig_epoch = epoch;
     }
@@ -271,18 +275,18 @@ public:
     // EIP-161 touch: brings the account into existence and marks it for empty-account cleanup.
     void touch(Account& a) {
         if (!a.exists) {
-            journal_.push_back({Kind::Exists, 0, &a, {}});
+            journal_.push({Kind::Exists, 0, &a, {}});
             a.exists = true;
         }
         if (a.touched_epoch != epoch) {
-            journal_.push_back({Kind::Touched, 0, &a, {}});
+            journal_.push({Kind::Touched, 0, &a, {}});
             a.touched_epoch = epoch;
             touched_.push_back(&a);
         }
     }
 
     void set_balance(Account& a, const u256& v) {
-        journal_.push_back({Kind::Balance, 0, &a, a.balance});
+        journal_.push({Kind::Balance, 0, &a, a.balance});
         a.balance = v;
     }
     void add_balance(Account& a, const u256& v) {
@@ -293,16 +297,16 @@ public:
         if (!v.is_zero()) set_balance(a, sub(a.balance, v));
     }
     void set_nonce(Account& a, uint64_t n) {
-        journal_.push_back({Kind::Nonce, 0, &a, u256{a.nonce}});
+        journal_.push({Kind::Nonce, 0, &a, u256{a.nonce}});
         a.nonce = n;
     }
     void set_code(Account& a, CodeRef code) {
         code_keepalive_.push_back(a.code);
-        journal_.push_back({Kind::Code, static_cast<uint32_t>(code_keepalive_.size() - 1), &a, {}});
+        journal_.push({Kind::Code, static_cast<uint32_t>(code_keepalive_.size() - 1), &a, {}});
         a.code = std::move(code);
     }
     void mark_created(Account& a) {
-        journal_.push_back({Kind::Created, a.created_epoch, &a, {}});
+        journal_.push({Kind::Created, a.created_epoch, &a, {}});
         a.created_epoch = epoch;
     }
     bool created_in_tx(const Account& a) const noexcept { return a.created_epoch == epoch; }
@@ -311,7 +315,7 @@ public:
     // Returns true the first time in this transaction.
     bool mark_destructed(Account& a) {
         if (a.destructed_epoch == epoch) return false;
-        journal_.push_back({Kind::Destructed, 0, &a, {}});
+        journal_.push({Kind::Destructed, 0, &a, {}});
         a.destructed_epoch = epoch;
         destructed_.push_back(&a);
         return true;
@@ -385,7 +389,33 @@ private:
 
     std::vector<Account*> table_;
     std::deque<Account> pool_;
-    std::vector<JournalEntry> journal_;
+    // The UndoLog: an append-only array whose push is a bounds check and a store.
+    class Journal {
+    public:
+        Journal() = default;
+        Journal(const Journal&) = delete;
+        Journal& operator=(const Journal&) = delete;
+        ~Journal() { std::free(data_); }
+        [[gnu::always_inline]] void push(const JournalEntry& e) {
+            if (size_ == cap_) [[unlikely]] grow();
+            data_[size_++] = e;
+        }
+        size_t size() const noexcept { return size_; }
+        bool empty() const noexcept { return size_ == 0; }
+        JournalEntry& back() noexcept { return data_[size_ - 1]; }
+        void pop_back() noexcept { --size_; }
+        void clear() noexcept { size_ = 0; }
+
+    private:
+        [[gnu::noinline]] void grow() {
+            cap_ = cap_ == 0 ? 256 : cap_ * 2;
+            data_ = static_cast<JournalEntry*>(std::realloc(data_, cap_ * sizeof(JournalEntry)));
+        }
+        JournalEntry* data_ = nullptr;
+        size_t size_ = 0;
+        size_t cap_ = 0;
+    };
+    Journal journal_;
     std::vector<Grave> graveyard_;
     std::vector<CodeRef> code_keepalive_;
     std::vector<Account*> touched_;

@@ -9,6 +9,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -98,6 +102,16 @@ ALWAYS_INLINE uint32_t tier1_backedge_threshold(uint32_t code_size) noexcept {
         t2 = sp->w[2];                                                                                                 \
         t3 = sp->w[3];                                                                                                 \
     } while (0)
+// Spills the cached top with one 32-byte store. Used before slow paths, which may read
+// the slot with either 8-byte or 32-byte loads: both forward from a single wide store.
+#if defined(__AVX2__)
+#define SPILL_WIDE()                                                                                                   \
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(sp),                                                                \
+                        _mm256_set_epi64x(static_cast<long long>(t3), static_cast<long long>(t2),                      \
+                                          static_cast<long long>(t1), static_cast<long long>(t0)))
+#else
+#define SPILL_WIDE() SPILL()
+#endif
 #define PUSH_SLOT()                                                                                                    \
     do {                                                                                                               \
         SPILL();                                                                                                       \
@@ -218,6 +232,8 @@ NOINLINE Program* ensure_program(Frame* f) {
         c->program_fork = f->fork;
     }
     f->prog = c->program;
+    f->t1_items = c->program->items;
+    f->t1_jump_map = c->program->jump_map;
     return c->program;
 }
 
@@ -383,7 +399,7 @@ HANDLER(op_mstore) {
         gas = grow_memory(f, gas, o + 32);
         if (gas < 0) [[unlikely]] FAIL(Status::OutOfGas);
     }
-    sp[-1].to_be(f->mem + o);
+    load_scalar(sp[-1]).to_be(f->mem + o);
     sp -= 2;
     LOAD();
     NEXT(1, 1);
@@ -560,7 +576,13 @@ bool slow_mcopy(Frame* f, u256* sp) {
         if (f->gas < 0) return fail(f, Status::OutOfGas);
     }
     if (!charge(f, 3 * to_words(n))) return false;
-    std::memmove(f->mem + dst, f->mem + src, n);
+    if (n == 32) { // one word: copy through a register pair instead of calling memmove
+        uint8_t word[32];
+        std::memcpy(word, f->mem + src, 32);
+        std::memcpy(f->mem + dst, word, 32);
+    } else {
+        std::memmove(f->mem + dst, f->mem + src, n);
+    }
     return true;
 }
 
@@ -599,7 +621,7 @@ bool slow_sstore(Frame* f, u256* sp) {
     const Fork fork = f->fork;
     State& st = *f->state;
     Account& a = *f->acct;
-    const u256& value = sp[-1];
+    const u256 value = load_scalar(sp[-1]);
 
     // EIP-2200: SSTORE needs more than the call stipend left.
     if (fork >= Fork::Istanbul && f->gas <= 2300) [[unlikely]] return fail(f, Status::OutOfGas);
@@ -643,17 +665,6 @@ bool slow_sstore(Frame* f, u256* sp) {
     return true;
 }
 
-bool slow_tload(Frame* f, u256* sp) {
-    sp[0] = f->state->tload(*f->acct, sp[0]);
-    return true;
-}
-
-bool slow_tstore(Frame* f, u256* sp) {
-    if (f->is_static) [[unlikely]] return fail(f, Status::StaticViolation);
-    f->state->tstore(*f->acct, sp[0], sp[-1]);
-    return true;
-}
-
 template <int N>
 bool slow_log(Frame* f, u256* sp) {
     if (f->is_static) [[unlikely]] return fail(f, Status::StaticViolation);
@@ -661,7 +672,7 @@ bool slow_log(Frame* f, u256* sp) {
     if (!mem_region(f, sp[0], sp[-1], o, n)) return false;
     if (!charge(f, 8 * n)) return false;
     u256 topics[4];
-    for (int i = 0; i < N; ++i) topics[i] = sp[-2 - i];
+    for (int i = 0; i < N; ++i) topics[i] = load_scalar(sp[-2 - i]);
     f->state->add_log(f->address, topics, N, f->mem + o, n);
     return true;
 }
@@ -889,7 +900,7 @@ bool slow_create(Frame* f, u256* sp) {
 template <class T, uint8_t OPC, int IN, int OUT, bool (*FN)(Frame*, u256*)>
 PN void op_slow(ARGS) {
     PRELUDE(OPC, IN, OUT > IN ? OUT - IN : 0);
-    SPILL();
+    SPILL_WIDE();
     f->gas = gas;
     if (!FN(f, sp)) [[unlikely]] return;
     gas = f->gas;
@@ -898,11 +909,47 @@ PN void op_slow(ARGS) {
     NEXT(1, 1);
 }
 
+// SLOAD: a slot that is already warm (or any slot before Berlin) is read without leaving
+// the handler; cold slots take the slow path, which journals the access.
+HANDLER(op_sload) {
+    PRELUDE(op::SLOAD, 1, 0);
+    Account& a = *f->acct;
+    const int64_t i = a.storage.find(TOS);
+    if (i >= 0) [[likely]] {
+        const Slot& slot = a.storage.at(static_cast<uint32_t>(i));
+        if (slot.warm_epoch == f->state->epoch || f->fork < Fork::Berlin) [[likely]] {
+            SET(slot.value);
+            NEXT(1, 1);
+        }
+    }
+    SPILL_WIDE();
+    f->gas = gas;
+    if (!slow_sload(f, sp)) [[unlikely]] return;
+    gas = f->gas;
+    LOAD();
+    NEXT(1, 1);
+}
+
+HANDLER(op_tload) {
+    PRELUDE(op::TLOAD, 1, 0);
+    SET(f->state->tload(*f->acct, TOS));
+    NEXT(1, 1);
+}
+
+HANDLER(op_tstore) {
+    PRELUDE(op::TSTORE, 2, 0);
+    if (f->is_static) [[unlikely]] FAIL(Status::StaticViolation);
+    f->state->tstore(*f->acct, TOS, load_scalar(sp[-1]));
+    sp -= 2;
+    LOAD();
+    NEXT(1, 1);
+}
+
 // Wraps a halting slow-path opcode (RETURN, REVERT, SELFDESTRUCT).
 template <class T, uint8_t OPC, int IN, bool (*FN)(Frame*, u256*)>
 PN void op_halt(ARGS) {
     PRELUDE(OPC, IN, 0);
-    SPILL();
+    SPILL_WIDE();
     f->gas = gas;
     (void)FN(f, sp);
 }
@@ -972,8 +1019,10 @@ PN void t1_block(ARGS) {
     gas -= b.gas;
     if (gas < 0) [[unlikely]] FAIL(Status::OutOfGas);
     const int64_t height = (sp - f->stack) + 1;
-    if (height < b.req) [[unlikely]] FAIL(Status::StackUnderflow);
-    if (height + b.grow > 1024) [[unlikely]] FAIL(Status::StackOverflow);
+    // One comparison covers both underflow (wraps to a huge value) and overflow.
+    if (static_cast<uint64_t>(height - b.req) > b.span) [[unlikely]] {
+        FAIL(height < b.req ? Status::StackUnderflow : Status::StackOverflow);
+    }
     ip += 2;
     DISPATCH1();
 }
@@ -1003,11 +1052,10 @@ PN void t1_pc(ARGS) {
 }
 
 ALWAYS_INLINE const Item* resolve_jump(const Frame* f, uint64_t a, uint64_t b, uint64_t c, uint64_t d) noexcept {
-    const Program* p = f->prog;
-    if ((b | c | d) != 0 || a >= p->code_size) [[unlikely]] return nullptr;
-    const uint32_t idx = p->jump_map[a];
+    if ((b | c | d) != 0 || a >= f->code_size) [[unlikely]] return nullptr;
+    const uint32_t idx = f->t1_jump_map[a];
     if (idx == 0) [[unlikely]] return nullptr;
-    return p->items + (idx - 1);
+    return f->t1_items + (idx - 1);
 }
 
 PN void t1_jump(ARGS) {
@@ -1135,6 +1183,19 @@ PN void t1_dup1_push(ARGS) {
 PN void t1_push_swap1_sub(ARGS) {
     SET(sub(TOS, u256{ip[1].u}));
     ip += 2;
+    DISPATCH1();
+}
+
+// PUSH c; SWAP1; DIV with a non-zero 64-bit constant: top / c through the reciprocal
+// computed at analysis time, so the division needs no hardware divide.
+PN void t1_push_swap1_div(ARGS) {
+    const u256 a = TOS;
+    if ((t1 | t2 | t3) == 0) {
+        SET64(t0 / (ip[1].u >> ip[3].u));
+    } else {
+        SET(div_limb(a, ip[1].u, ip[2].u, static_cast<unsigned>(ip[3].u)));
+    }
+    ip += 4;
     DISPATCH1();
 }
 
@@ -1345,12 +1406,12 @@ void fill_table(Handler* t) {
     t[op::MLOAD] = op_mload<T>;
     t[op::MSTORE] = op_mstore<T>;
     t[op::MSTORE8] = op_mstore8<T>;
-    t[op::SLOAD] = op_slow<T, op::SLOAD, 1, 1, slow_sload>;
+    t[op::SLOAD] = op_sload<T>;
     t[op::SSTORE] = op_slow<T, op::SSTORE, 2, 0, slow_sstore>;
     t[op::MSIZE] = op_msize<T>;
     t[op::GAS] = op_gas<T>;
-    t[op::TLOAD] = op_slow<T, op::TLOAD, 1, 1, slow_tload>;
-    t[op::TSTORE] = op_slow<T, op::TSTORE, 2, 0, slow_tstore>;
+    t[op::TLOAD] = op_tload<T>;
+    t[op::TSTORE] = op_tstore<T>;
     t[op::MCOPY] = op_slow<T, op::MCOPY, 3, 0, slow_mcopy>;
     fill_dup_swap<T>(t, std::make_index_sequence<16>{});
     t[op::LOG0 + 0] = op_slow<T, op::LOG0 + 0, 2, 0, slow_log<0>>;
@@ -1473,8 +1534,14 @@ struct Analyzer {
         if (!open) return;
         BlockInfo b;
         b.gas = static_cast<uint32_t>(block_gas);
-        b.req = static_cast<uint16_t>(req > 1025 ? 1025 : req);
-        b.grow = static_cast<uint16_t>(grow > 1025 ? 1025 : grow);
+        if (req + grow > 1024) {
+            // No entry height satisfies the block: it always fails its stack check.
+            b.req = 2048;
+            b.span = 0;
+        } else {
+            b.req = static_cast<uint16_t>(req);
+            b.span = static_cast<uint16_t>(1024 - grow - req);
+        }
         items[block_item + 1].blk = b;
         open = false;
     }
@@ -1541,7 +1608,7 @@ struct Analyzer {
         case op::JUMPI:
         case op::MSTORE:
         case op::MLOAD: return true;
-        case op::SWAP1: return at(after) == op::SUB;
+        case op::SWAP1: return at(after) == op::SUB || at(after) == op::DIV;
         default: return push_op_handler(next) != nullptr;
         }
     }
@@ -1604,6 +1671,18 @@ struct Analyzer {
                 return len + 1;
             }
             if (!v.fits_u64()) return 0;
+            if (next == op::SWAP1 && at(npc + 1) == op::DIV && v.w[0] != 0) {
+                account(o);
+                account(op::SWAP1);
+                account(op::DIV);
+                const LimbDivisor d = LimbDivisor::make(v.w[0]);
+                emit(t1_push_swap1_div);
+                emit_u(d.dn);
+                emit_u(d.recip);
+                emit_u(d.shift);
+                ++fused;
+                return len + 2;
+            }
             if (next == op::SWAP1 && at(npc + 1) == op::SUB) {
                 account(o);
                 account(op::SWAP1);

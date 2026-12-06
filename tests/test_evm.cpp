@@ -326,6 +326,8 @@ TEST_CASE(evm_tiers_agree_on_random_programs) {
                     "505050",       // POP POP POP
                     "50505050",     // POP x 4
                     "6007" "9003",  // PUSH SWAP1 SUB
+                    "6007" "9004",  // PUSH SWAP1 DIV (constant divisor)
+                    "670de0b6b3a7640000" "9004", // PUSH8 1e18 SWAP1 DIV
                     "6003" "6009",  // PUSH PUSH
                     "8060" "05",    // DUP1 PUSH
                     "6020" "52",    // PUSH MSTORE

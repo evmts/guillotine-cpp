@@ -82,6 +82,11 @@ TEST_CASE(uint256_add_sub_mul_match_gmp) {
         CHECK(mul(a, b) == r.low());
         CHECK_EQ(lt(a, b), mpz_cmp(ma.v, mb.v) < 0);
         CHECK_EQ(gt(a, b), mpz_cmp(ma.v, mb.v) > 0);
+        Mpz sa, sb;
+        to_signed(sa.v, a);
+        to_signed(sb.v, b);
+        CHECK_EQ(slt(a, b), mpz_cmp(sa.v, sb.v) < 0);
+        CHECK_EQ(sgt(a, b), mpz_cmp(sa.v, sb.v) > 0);
     }
 }
 
@@ -107,6 +112,20 @@ TEST_CASE(uint256_div_mod_match_gmp) {
         mpz_tdiv_qr(q.v, r.v, sa.v, sb.v); // truncation toward zero, remainder takes the dividend's sign
         CHECK(sdiv(a, b) == q.low());
         CHECK(smod(a, b) == r.low());
+    }
+}
+
+TEST_CASE(uint256_prepared_limb_division_matches_gmp) {
+    Rng rng;
+    for (int i = 0; i < 40000; ++i) {
+        const uint256 a = rng.word();
+        uint64_t d = rng.next();
+        if (i % 3 == 0) d >>= rng.next() % 64; // small and unnormalized divisors
+        if (d == 0) d = 1;
+        const LimbDivisor prepared = LimbDivisor::make(d);
+        Mpz ma(a), md(uint256{d}), q;
+        mpz_tdiv_q(q.v, ma.v, md.v);
+        CHECK(div_limb(a, prepared.dn, prepared.recip, static_cast<unsigned>(prepared.shift)) == q.low());
     }
 }
 

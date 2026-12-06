@@ -78,7 +78,7 @@ void State::destroy(Account& a) {
     g.balance = a.balance;
     g.code = std::move(a.code);
     g.storage.swap(a.storage);
-    journal_.push_back({Kind::Destroyed, static_cast<uint32_t>(graveyard_.size() - 1), &a, {}});
+    journal_.push({Kind::Destroyed, static_cast<uint32_t>(graveyard_.size() - 1), &a, {}});
     a.exists = false;
     a.nonce = 0;
     a.balance = {};

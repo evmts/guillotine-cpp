@@ -24,7 +24,7 @@ for step in "$@"; do
       node scripts/parity.mjs /tmp/workloads ./build/guillotine-cpp-bench /tmp/bins/guillotine-compare --quick 2>&1 | tail -96 || status=1 ;;
     parity)
       node scripts/parity.mjs /tmp/workloads ./build/guillotine-cpp-bench /tmp/bins/guillotine-compare \
-        --rounds "${ROUNDS:-3}" --out /tmp/parity.json 2>&1 | tail -96 || status=1 ;;
+        --rounds "${ROUNDS:-3}" --out /tmp/parity.json --md /tmp/parity.md 2>&1 | tail -96 || status=1 ;;
     *) echo "unknown step: $step"; status=1 ;;
   esac
 done

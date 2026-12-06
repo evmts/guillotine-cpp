@@ -90,4 +90,36 @@ for (const mode of modes) {
 }
 console.log(`PARITY SUMMARY: checked=${rows.length} mismatches=${mismatches}`);
 if (outPath) fs.writeFileSync(outPath, JSON.stringify({ rows }, null, 1));
+
+// Optional Markdown report: per-mode tables, per-category and overall geometric means.
+const mdPath = opt('--md', '');
+if (mdPath) {
+  const fmt = (ns) => {
+    if (ns == null) return '-';
+    if (ns >= 1e6) return (ns / 1e6).toFixed(2) + ' ms';
+    if (ns >= 1e3) return (ns / 1e3).toFixed(2) + ' us';
+    return ns.toFixed(0) + ' ns';
+  };
+  const lines = [];
+  for (const mode of modes) {
+    const rs = rows.filter((r) => r.mode === mode);
+    const good = rs.filter((r) => r.parity && r.cpp_median_ns > 0 && r.zig_median_ns > 0);
+    lines.push(`### ${mode} mode`, '');
+    lines.push('| Category | Workloads | guillotine-cpp faster on | Geomean speed vs Zig Guillotine |', '| --- | ---: | ---: | ---: |');
+    const cats = [...new Set(rs.map((r) => r.category))];
+    for (const c of [...cats, null]) {
+      const sel = good.filter((r) => c === null || r.category === c);
+      const g = geomean(sel.map((r) => r.zig_median_ns / r.cpp_median_ns));
+      lines.push(`| ${c ?? '**all**'} | ${sel.length} | ${sel.filter((r) => r.cpp_median_ns < r.zig_median_ns).length} | ${c === null ? '**' : ''}${g.toFixed(2)}x${c === null ? '**' : ''} |`);
+    }
+    lines.push('', '| Workload | Category | Fork | Gas used | Parity | Zig Guillotine | guillotine-cpp | Speed vs Zig |', '| --- | --- | --- | ---: | :---: | ---: | ---: | ---: |');
+    for (const r of rs) {
+      const ratio = r.cpp_median_ns && r.zig_median_ns ? (r.zig_median_ns / r.cpp_median_ns).toFixed(2) + 'x' : '-';
+      lines.push(`| ${r.workload} | ${r.category} | ${r.hardfork} | ${r.gas_used ?? '-'} | ${r.parity ? 'exact' : 'MISMATCH'} | ${fmt(r.zig_median_ns)} | ${fmt(r.cpp_median_ns)} | ${ratio} |`);
+    }
+    lines.push('');
+  }
+  lines.push(`Parity: ${rows.length - mismatches} of ${rows.length} workload/mode pairs match on success, gas used, and output bytes.`);
+  fs.writeFileSync(mdPath, lines.join('\n') + '\n');
+}
 process.exit(mismatches === 0 ? 0 : 1);

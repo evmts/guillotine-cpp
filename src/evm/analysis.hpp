@@ -19,9 +19,11 @@ using Handler = void (__attribute__((preserve_none)) *)(const Item* ip, u256* sp
                                                          uint64_t t1, uint64_t t2, uint64_t t3);
 
 struct BlockInfo {
-    uint32_t gas;  // static gas of every instruction in the basic block
+    uint32_t gas; // static gas of every instruction in the basic block
+    // The block runs without further stack checks when the entry height h satisfies
+    // req <= h <= req + span, i.e. (h - req) as an unsigned value is at most span.
     uint16_t req;  // stack items the block needs on entry
-    uint16_t grow; // maximum stack growth inside the block
+    uint16_t span; // 1024 - (maximum growth inside the block) - req
 };
 
 union Item {

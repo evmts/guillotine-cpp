@@ -175,6 +175,8 @@ struct Frame {
     const uint8_t* code;
     Code* code_obj;
     Program* prog;
+    const Item* t1_items;        // Tier 1: the program's item stream
+    const uint32_t* t1_jump_map; // Tier 1: pc -> 1 + block item index
     const uint8_t* input;
     uint64_t input_size;
     const uint8_t* ret_data; // return data of the last sub-call

@@ -6,6 +6,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include "base/fork.hpp"
 #include "base/types.hpp"
 
@@ -57,45 +61,74 @@ struct Code {
         return hash_value;
     }
 
-    // Extends the JUMPDEST bitmap through `target`, skipping PUSH immediates.
-    [[gnu::noinline]] void scan_through(uint32_t target) noexcept {
-        if (jd_bits.empty()) jd_bits.assign((size + 63) / 64 + 1, 0);
-        uint32_t pc = jd_scanned;
-        while (pc <= target && pc < size) {
-            const uint8_t op = bytes[pc];
-            if (op == 0x5b) jd_bits[pc >> 6] |= 1ULL << (pc & 63);
-            else if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
-            ++pc;
-        }
-        jd_scanned = pc;
-    }
-
     [[gnu::always_inline]] bool is_jumpdest(uint64_t target) noexcept {
         if (target >= size) [[unlikely]] return false;
         if (!jd_bits.empty() && ((jd_bits[target >> 6] >> (target & 63)) & 1)) [[likely]] return true;
         return prove_jumpdest(static_cast<uint32_t>(target));
     }
 
-    // Decides a jump target the bitmap does not yet cover, without scanning the code when
-    // possible. A 0x5b byte is PUSH data only if one of the 32 bytes before it is a PUSHn
-    // opcode byte long enough to reach it. When no such byte exists the target is a
-    // JUMPDEST whatever the instruction boundaries are; otherwise the bitmap is extended
-    // through the target by a linear scan.
+    // True when none of the 32 bytes before `pc` is a PUSHn opcode byte long enough to
+    // reach it: then `pc` cannot be PUSH data, whatever the instruction boundaries are.
+    [[gnu::always_inline]] bool unreachable_by_push(uint32_t pc) const noexcept {
+#if defined(__AVX2__)
+        if (pc >= 32) [[likely]] {
+            // Byte i of the window sits at distance 32 - i. It reaches pc when it is a PUSH
+            // opcode of at least that length: 0x5f + distance <= byte <= 0x7f. As signed
+            // bytes that is byte > 0x5e + distance, which also rejects bytes >= 0x80.
+            alignas(32) static constexpr int8_t kThreshold[32] = {
+                0x7e, 0x7d, 0x7c, 0x7b, 0x7a, 0x79, 0x78, 0x77, 0x76, 0x75, 0x74, 0x73, 0x72, 0x71, 0x70, 0x6f,
+                0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x69, 0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60, 0x5f};
+            const __m256i window = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bytes + pc - 32));
+            const __m256i limit = _mm256_load_si256(reinterpret_cast<const __m256i*>(kThreshold));
+            return _mm256_movemask_epi8(_mm256_cmpgt_epi8(window, limit)) == 0;
+        }
+#endif
+        const uint32_t reach = pc < 32 ? pc : 32;
+        bool covered = false;
+        for (uint32_t k = 1; k <= reach; ++k) {
+            const uint8_t b = bytes[pc - k];
+            covered |= (b >= 0x5f + k) & (b <= 0x7f);
+        }
+        return !covered;
+    }
+
+    [[gnu::always_inline]] bool bit(uint32_t pc) const noexcept { return (jd_bits[pc >> 6] >> (pc & 63)) & 1; }
+    [[gnu::always_inline]] void set_bit(uint32_t pc) noexcept { jd_bits[pc >> 6] |= 1ULL << (pc & 63); }
+
+    // Decides a jump target the bitmap does not yet cover, without scanning the whole code.
+    // First the local test above. When that is inconclusive, walk backward to the nearest
+    // certain instruction boundary (a proven JUMPDEST, a locally provable one, or the end
+    // of the scanned prefix) and decode forward from there to the target.
     [[gnu::noinline]] bool prove_jumpdest(uint32_t target) noexcept {
         if (target < jd_scanned || bytes[target] != 0x5b) return false;
         if (jd_bits.empty()) jd_bits.assign((size + 63) / 64 + 1, 0);
-        const uint32_t reach = target < 32 ? target : 32;
-        bool covered = false;
-        for (uint32_t k = 1; k <= reach; ++k) {
-            const uint8_t b = bytes[target - k];
-            covered |= (b >= 0x5f + k) & (b <= 0x7f);
-        }
-        if (!covered) {
-            jd_bits[target >> 6] |= 1ULL << (target & 63);
+        if (unreachable_by_push(target)) {
+            set_bit(target);
             return true;
         }
-        scan_through(target);
-        return (jd_bits[target >> 6] >> (target & 63)) & 1;
+        uint32_t start = jd_scanned;
+        for (uint32_t p = target; p-- > jd_scanned;) {
+            if (bit(p)) {
+                start = p;
+                break;
+            }
+            if (bytes[p] == 0x5b && unreachable_by_push(p)) {
+                set_bit(p);
+                start = p;
+                break;
+            }
+        }
+        uint32_t pc = start;
+        while (pc < target) {
+            const uint8_t op = bytes[pc];
+            if (op == 0x5b) set_bit(pc);
+            else if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
+            ++pc;
+        }
+        if (start == jd_scanned) jd_scanned = pc < size ? pc : size;
+        if (pc != target) return false;
+        set_bit(target);
+        return true;
     }
 
     // EIP-7702 delegation designator: 0xef0100 || address.
