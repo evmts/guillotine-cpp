@@ -1,16 +1,18 @@
 # guillotine-cpp
 
+> **guillotine-cpp passes 100% of the official Ethereum state tests** (66,652/66,652 in EEST v21.0.3, Frontier–Osaka). This C++ port is primarily a cross-language testbed for improving the official Zig Guillotine EVM. Anyone is welcome to fork it. [Official Guillotine repository](https://github.com/evmts/guillotine)
+
 An open-source C++23 implementation of the Guillotine EVM interpreter: a two-tier interpreter
 with tail-call dispatch, covering every hardfork from Frontier through Osaka.
 
 | Check | Result | Where |
 | --- | --- | --- |
 | Ethereum Execution Spec Tests `tests@v21.0.3`, state tests, Frontier..Osaka | **66,652 / 66,652 pass** in each of four tier configurations | `guillotine-cpp-eest` |
-| Parity with Zig Guillotine (`guillotine-compare`) on 45 workloads, warm and cold | **90 / 90 exact** on success, gas used, and output bytes | `scripts/parity.mjs` |
-| Unit tests | **39 cases, 647,291 checks, 0 failures** | `guillotine_cpp_tests` |
-| Speed against Zig Guillotine, same machine, same job | **1.352× warm, 1.315× cold** over 45 workloads | `guillotine-cpp-bench` |
+| Parity with Zig Guillotine (`guillotine-compare`) on 45 workloads, warm and cold | **270 / 270 exact** across three paired rounds on success, gas used, and output bytes | `scripts/parity.mjs` |
+| Unit tests | **48 cases, 655,552 checks, 0 failures** | `guillotine_cpp_tests` |
+| Speed against Zig Guillotine, same machine, same job | **1.600× warm, 1.602× cold** on the 214-workload fleet composite. **1.389× warm, 1.290× cold** on the 45-workload suite | `guillotine-cpp-bench` |
 
-With the corrected harness, `onchain_lm_v2` went from 191.51 ms to 137.76 ms warm and 182.55 ms to 128.68 ms cold. All 90 workload/mode pairs have before-and-after measurements. [Benchmark tables](BENCHMARKS.md) · [Performance audit](PERF_REVIEW.md)
+The previous C++ commit scored 1.554× Zig warm and 1.424× cold when rebuilt and run alongside this version on the 214-workload suite. [Benchmark tables](BENCHMARKS.md) · [Performance audit](PERF_REVIEW.md)
 
 All builds, tests, and measurements run inside Cloudflare Containers through
 `scripts/cf_run.sh`. Nothing is compiled on a developer machine.
@@ -26,11 +28,11 @@ All builds, tests, and measurements run inside Cloudflare Containers through
    raw bytecode             fused dispatch schedule
    per-opcode gas/stack     per-block gas/stack check
    lazy JUMPDEST proof      static jumps pre-resolved
-        |    promote when         superinstructions
-        +--> calls or loop  ---->      |
-             back-edges pay            |
-             for analysis              |
-        +------------------------+-----+
+        |                   superinstructions
+        |                              |
+        +--- third visit to entry ---->|
+        |<------ cold jump target -----+
+        +-----------+------------------+
                     |
      musttail + preserve_none handlers
      (ip, sp, gas, frame, top-of-stack t0..t3 in registers)
@@ -43,10 +45,10 @@ All builds, tests, and measurements run inside Cloudflare Containers through
 Tier 0 executes raw bytecode with no preprocessing. Each handler charges static gas and checks
 stack bounds for its own opcode.
 
-Jump targets are validated lazily. A `0x5b` byte is PUSH data only if one of the 32 bytes before
-it begins a `PUSHn` instruction long enough to reach it. One 32-byte SIMD compare proves most
-targets valid without scanning the code. When the compare is inconclusive, the interpreter
-walks back to the nearest proven instruction boundary and decodes forward from there.
+Jump targets are validated lazily. A `0x5b` byte is PUSH data only if one of the preceding 32 bytes
+begins a `PUSHn` instruction long enough to reach it. An AVX2 compare (or a scalar scan)
+finds the nearest candidate. Tier 0 follows candidate offsets back to an instruction boundary
+and decodes forward. A small memo caches proven targets. Long chains use a prefix bitmap.
 A contract that executes no taken jumps pays no scanning cost.
 
 ### Tier 1: fused dispatch schedule
@@ -77,10 +79,10 @@ The fusion list comes from executed-opcode n-gram counts over the 45 benchmark w
 
 ### Tier promotion
 
-Analysis costs time proportional to code size, so the thresholds scale with it. Code moves to
-Tier 1 after `max(4, size / 64)` calls, or mid-frame after `max(32, size / 8)` taken backward
-jumps. A promoted frame continues at the jump target inside the Tier 1 schedule: both tiers
-share the stack layout and the register convention, so no state is converted.
+Adaptive execution counts visits to bytecode entry and each reached `JUMPDEST`. On the third
+visit, the analyzer compiles the region beginning there. Both tiers share a stack layout and
+register convention, so the running frame can enter a compiled region directly. A jump to a
+cold region resumes raw execution. Hot static edges link directly to compiled targets.
 
 ### Dispatch
 
@@ -106,10 +108,11 @@ for the whole chain. Opcode semantics are written once as templates and instanti
 
 | Component | Design |
 | --- | --- |
-| SlotStore | per-account open-addressing table over a dense slot vector; one multiply per lookup |
+| SlotStore | persistent values, original values, warmth, and transient values share a dense slot table. A 64-entry memo caches recent slot indexes |
+| Logs | LOG writes receipt entries directly into one RLP buffer. A checkpoint records its length for rollback |
 | UndoLog | append-only journal; checkpoint is an index, revert pops entries |
 | Access tracking | warmth, transaction-original values, transient storage, and created/destructed marks carry a transaction epoch; starting a transaction bumps one counter |
-| Pools | per-depth stacks and frame memories are reused within each EVM and released on destruction |
+| Pools | nested calls use the unused tail of a per-thread stack region. Frame memory and precompile output belong to each EVM |
 
 ### Consensus coverage
 
@@ -144,7 +147,7 @@ prebuilt dependencies to `/opt/evm-deps`.
 NEED_EEST=1 ./scripts/cf_run.sh "./scripts/ci.sh eest"
 
 # EEST in all four tier configurations, plus unit tests
-NEED_EEST=1 ./scripts/cf_run.sh "./scripts/ci.sh unit eest-all-tiers"
+NEED_EEST=1 ./scripts/cf_run.sh "./scripts/ci.sh unit trace eest-all-tiers"
 
 # 45-workload parity and timing against Zig Guillotine
 NEED_BENCH=1 ./scripts/cf_run.sh "./scripts/ci.sh parity"
@@ -176,9 +179,10 @@ last line is `EEST SUMMARY: passed=X failed=Y total=Z`.
 ```
 guillotine-cpp-bench --workload <path.json> --engine guillotine-cpp --mode cold|warm
                      [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N]
+                     [--trace <path|-> | --trace-profile <path|->]
 ```
 
-Prints one JSON line:
+A sampled benchmark prints one JSON line.
 
 ```json
 {"status":"ok","engine":"guillotine-cpp","mode":"warm","workload":"counter","hardfork":"OSAKA","success":true,"gas_used":43363,"output_hex":"0x","median_ns":260.00,"mean_ns":280.30,"p95_ns":370.00,"samples":200, ...}
@@ -193,6 +197,15 @@ Every sample is compared with the first run for success, gas used, and output by
 
 Engines: `guillotine-cpp` (default), `guillotine-cpp-nofusion` (Tier 1 without
 superinstructions), `guillotine-cpp-tier0` (Tier 0 only).
+
+Use `--trace -` to stream one NDJSON transaction trace to stdout. Each step records the
+pre-opcode gas, static gas cost, frame depth, bottom-to-top stack, memory size, and refund.
+The final record includes success, gas used, output bytes, and step count.
+
+Use `--trace-profile profile.json` for one performance profile in the requested mode.
+The normal interpreter measures `wall_ns`. A separately compiled interpreter replays the same
+workload to count dispatches, promotions, compilations, proofs, and fusions. A Tier 0 replay
+counts logical opcodes and trigrams. Dispatch counts include block headers and link handlers.
 
 ## Layout
 
