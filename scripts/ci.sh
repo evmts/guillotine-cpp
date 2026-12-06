@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and verify inside the Cloudflare container (run through scripts/cf_run.sh).
-#   scripts/ci.sh [unit] [eest] [eest-all-tiers] [parity-quick] [parity]
+#   scripts/ci.sh [unit] [trace] [eest] [eest-all-tiers] [parity-quick] [parity]
 # Needs NEED_EEST=1 for the EEST steps and NEED_BENCH=1 for the parity steps.
 set -uo pipefail
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release > /dev/null || exit 1
@@ -23,6 +23,7 @@ status=0
 for step in "$@"; do
   case "$step" in
     unit) ./build/guillotine_cpp_tests 2>&1 | tail -12 || status=1 ;;
+    trace) node scripts/check_trace.mjs || status=1 ;;
     eest) run_eest || status=1 ;;
     eest-all-tiers)
       for mode in "" "--tier0" "--tier1" "--tier1 --no-fusion"; do

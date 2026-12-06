@@ -22,6 +22,15 @@
 #include "evm/evm.hpp"
 #include "evm/optable.hpp"
 
+#ifdef GUILLOTINE_TRACE
+#include "evm/trace.hpp"
+#define OBSERVE_RAW() trace::raw(*f, PC0, sp, gas, TOS)
+#define OBSERVE_SCHEDULE() trace::scheduled(*f, ip)
+#else
+#define OBSERVE_RAW() ((void)0)
+#define OBSERVE_SCHEDULE() ((void)0)
+#endif
+
 namespace guillotine {
 
 namespace {
@@ -57,18 +66,6 @@ struct T1 {
 // Largest memory offset or size the interpreter accepts; anything larger costs more gas
 // than any transaction can carry.
 constexpr uint64_t kMemLimit = 1ULL << 32;
-
-// Tier promotion policy.
-// Tier promotion policy. Analysis costs time proportional to the code size, so the amount
-// of Tier 0 work that justifies it scales with the code size too.
-ALWAYS_INLINE uint32_t tier1_call_threshold(uint32_t code_size) noexcept {
-    const uint32_t scaled = code_size / 64;
-    return scaled < 4 ? 4 : scaled; // calls of the same code that stay in Tier 0
-}
-ALWAYS_INLINE uint32_t tier1_backedge_threshold(uint32_t code_size) noexcept {
-    const uint32_t scaled = code_size / 8;
-    return scaled < 32 ? 32 : scaled; // taken backward jumps in one Tier 0 frame
-}
 
 #define TOS (u256{t0, t1, t2, t3})
 #define SET(expr)                                                                                                      \
@@ -132,10 +129,11 @@ ALWAYS_INLINE uint32_t tier1_backedge_threshold(uint32_t code_size) noexcept {
 #endif
 #define DISPATCH0()                                                                                                    \
     do {                                                                                                               \
+        OBSERVE_RAW();                                                                                                 \
         OPSTAT(*PC0);                                                                                                  \
         MUSTTAIL return static_cast<const Handler*>(f->tbl0)[*PC0](PASS);                                              \
     } while (0)
-#define DISPATCH1() MUSTTAIL return ip->fn(PASS)
+#define DISPATCH1() do { OBSERVE_SCHEDULE(); MUSTTAIL return ip->fn(PASS); } while (0)
 
 // Tier 0 per-instruction checks: static gas, stack underflow, stack overflow.
 #define PRELUDE(OPC, IN, GROW)                                                                                         \
@@ -224,18 +222,24 @@ ALWAYS_INLINE uint64_t to_words(uint64_t n) noexcept { return (n + 31) / 32; }
 
 // ------------------------------------------------------------------ program cache
 
-NOINLINE Program* ensure_program(Frame* f) {
-    Code* c = f->code_obj;
-    if (c->program == nullptr || c->program_fork != f->fork || c->program_fusion != f->evm->enable_fusion) {
-        if (c->program != nullptr) destroy_program(c->program);
-        c->program = analyze(c->bytes, c->size, f->fork, f->evm->enable_fusion);
-        c->program_fork = f->fork;
-        c->program_fusion = f->evm->enable_fusion;
+void attach_program(Frame* f, Program* p) {
+    f->prog = p;
+    f->t1_jump_map = p->jump_map.get();
+}
+
+NOINLINE const Item* compile_region(Frame* f, uint32_t pc);
+
+// pc is either zero at frame entry or a proven instruction boundary at a
+// JUMPDEST. Counters saturate by becoming direct links to compiled code.
+ALWAYS_INLINE const Item* visit_region(Frame* f, uint32_t pc) {
+    TierCache& cache = *f->tier_cache;
+    if (Program* p = cache.program) {
+        if (f->prog != p) attach_program(f, p); // a recursive child may have compiled first
+        if (pc == 0 && p->entry) return p->entry;
+        if (const Item* block = p->jump_map[pc]) return block;
     }
-    f->prog = c->program;
-    f->t1_items = c->program->items;
-    f->t1_jump_map = c->program->jump_map;
-    return c->program;
+    if (!cache.hot(pc, f->code_size)) return nullptr;
+    return compile_region(f, pc);
 }
 
 // ------------------------------------------------------------------ halting
@@ -607,12 +611,10 @@ bool slow_blobhash(Frame* f, u256* sp) {
     return true;
 }
 
-bool slow_sload(Frame* f, u256* sp) {
+[[gnu::noinline]] bool slow_sload(Frame* f, u256* sp, uint32_t idx) {
     Account& a = *f->acct;
-    const uint32_t idx = a.storage.get(sp[0]);
-    if (f->fork >= Fork::Berlin && f->state->warm_slot(a, idx)) {
-        if (!charge(f, 2000)) return false;
-    }
+    if (idx == SlotStore::missing) idx = a.storage.get(sp[0]);
+    if (f->fork >= Fork::Berlin && f->state->warm_slot(a, idx) && !charge(f, 2000)) return false;
     sp[0] = a.storage.at(idx).value;
     return true;
 }
@@ -672,9 +674,8 @@ bool slow_log(Frame* f, u256* sp) {
     uint64_t o, n;
     if (!mem_region(f, sp[0], sp[-1], o, n)) return false;
     if (!charge(f, 8 * n)) return false;
-    u256 topics[4];
-    for (int i = 0; i < N; ++i) topics[i] = load_scalar(sp[-2 - i]);
-    f->state->add_log(f->address, topics, N, f->mem + o, n);
+    const std::span<const u256> topics(sp - (N + 1), N);
+    f->state->add_log(f->address, topics, n == 0 ? nullptr : f->mem + o, n);
     return true;
 }
 
@@ -800,6 +801,7 @@ bool slow_call(Frame* f, u256* sp) {
     Message msg;
     msg.kind = K;
     msg.depth = f->depth + 1;
+    msg.stack_base = &result + 2; // one sentinel between the surviving parent words and the child
     msg.gas = forwarded;
     msg.code_address = dst;
     msg.input = f->mem + in_o;
@@ -875,6 +877,7 @@ bool slow_create(Frame* f, u256* sp) {
     Message msg;
     msg.kind = Create2 ? CallKind::Create2 : CallKind::Create;
     msg.depth = f->depth + 1;
+    msg.stack_base = &result + 2; // one sentinel between the surviving parent words and the child
     msg.gas = forwarded;
     msg.sender = f->address;
     msg.value = value;
@@ -910,14 +913,12 @@ PN void op_slow(ARGS) {
     NEXT(1, 1);
 }
 
-// SLOAD: a slot that is already warm (or any slot before Berlin) is read without leaving
-// the handler; cold slots take the slow path, which journals the access.
 HANDLER(op_sload) {
     PRELUDE(op::SLOAD, 1, 0);
     Account& a = *f->acct;
-    const int64_t i = a.storage.find(TOS);
-    if (i >= 0) [[likely]] {
-        const Slot& slot = a.storage.at(static_cast<uint32_t>(i));
+    const uint32_t idx = a.storage.lookup<false>(TOS);
+    if (idx != SlotStore::missing) [[likely]] {
+        const Slot& slot = a.storage.at(idx);
         if (slot.warm_epoch == f->state->epoch || f->fork < Fork::Berlin) [[likely]] {
             SET(slot.value);
             NEXT(1, 1);
@@ -925,7 +926,7 @@ HANDLER(op_sload) {
     }
     SPILL_WIDE();
     f->gas = gas;
-    if (!slow_sload(f, sp)) [[unlikely]] return;
+    if (!slow_sload(f, sp, idx)) [[unlikely]] return;
     gas = f->gas;
     LOAD();
     NEXT(1, 1);
@@ -957,20 +958,6 @@ PN void op_halt(ARGS) {
 
 // ------------------------------------------------------------------ Tier 0 control flow
 
-// Continues a taken Tier 0 jump to `target`: either dispatches in Tier 0 or, once the
-// frame has taken enough backward jumps, promotes into the Tier 1 schedule.
-#define T0_TAKE_JUMP(target)                                                                                           \
-    do {                                                                                                               \
-        const uint8_t* dst_ = f->code + (target);                                                                      \
-        if (dst_ <= PC0 && ++f->backedges >= f->backedge_limit) [[unlikely]] {                                         \
-            const Program* p_ = ensure_program(f);                                                                     \
-            ip = p_->items + (p_->jump_map[(target)] - 1);                                                             \
-            DISPATCH1();                                                                                               \
-        }                                                                                                              \
-        ip = reinterpret_cast<const Item*>(dst_);                                                                      \
-        DISPATCH0();                                                                                                   \
-    } while (0)
-
 PN void t0_jump(ARGS) {
     using T = T0;
     PRELUDE(op::JUMP, 1, 0);
@@ -978,7 +965,8 @@ PN void t0_jump(ARGS) {
     --sp;
     LOAD();
     if (!target.fits_u64() || !f->code_obj->is_jumpdest(target.w[0])) [[unlikely]] FAIL(Status::BadJump);
-    T0_TAKE_JUMP(target.w[0]);
+    ip = reinterpret_cast<const Item*>(f->code + target.w[0]);
+    DISPATCH0();
 }
 
 PN void t0_jumpi(ARGS) {
@@ -993,11 +981,22 @@ PN void t0_jumpi(ARGS) {
         DISPATCH0();
     }
     if (!target.fits_u64() || !f->code_obj->is_jumpdest(target.w[0])) [[unlikely]] FAIL(Status::BadJump);
-    T0_TAKE_JUMP(target.w[0]);
+    ip = reinterpret_cast<const Item*>(f->code + target.w[0]);
+    DISPATCH0();
 }
 
 PN void t0_jumpdest(ARGS) {
     using T = T0;
+    if (f->tier_cache) {
+        if (const Item* block = visit_region(f, static_cast<uint32_t>(PC0 - f->code))) {
+#ifdef GUILLOTINE_TRACE
+            // The raw handler performed a tier check. The schedule charges this JUMPDEST.
+            if (trace::active && trace::active->pass == trace::Pass::Dispatches) --trace::active->tier0_ops;
+#endif
+            ip = block;
+            DISPATCH1();
+        }
+    }
     PRELUDE(op::JUMPDEST, 0, 0);
     ip = reinterpret_cast<const Item*>(PC0 + 1);
     DISPATCH0();
@@ -1052,36 +1051,55 @@ PN void t1_pc(ARGS) {
     DISPATCH1();
 }
 
-ALWAYS_INLINE const Item* resolve_jump(const Frame* f, uint64_t a, uint64_t b, uint64_t c, uint64_t d) noexcept {
-    if ((b | c | d) != 0 || a >= f->code_size) [[unlikely]] return nullptr;
-    const uint32_t idx = f->t1_jump_map[a];
-    if (idx == 0) [[unlikely]] return nullptr;
-    return f->t1_items + (idx - 1);
-}
+// Cold cross-region edges return to the raw JUMPDEST handler, which owns
+// the visit counter and can switch the live frame back to Tier 1.
+#define T1_LAND(target)                                                                    \
+    do {                                                                                   \
+        const uint64_t pc_ = (target);                                                     \
+        if (pc_ >= f->code_size) [[unlikely]] FAIL(Status::BadJump);                       \
+        if (const Item* block_ = f->t1_jump_map[pc_]) {                                    \
+            ip = block_;                                                                   \
+            DISPATCH1();                                                                    \
+        }                                                                                  \
+        if (!f->code_obj->is_jumpdest(pc_)) [[unlikely]] FAIL(Status::BadJump);            \
+        ip = reinterpret_cast<const Item*>(f->code + pc_);                                 \
+        DISPATCH0();                                                                        \
+    } while (0)
 
 PN void t1_jump(ARGS) {
-    const Item* dst = resolve_jump(f, t0, t1, t2, t3);
-    if (dst == nullptr) [[unlikely]] FAIL(Status::BadJump);
+    if ((t1 | t2 | t3) != 0) [[unlikely]] FAIL(Status::BadJump);
+    const uint64_t target = t0;
     --sp;
     LOAD();
-    ip = dst;
-    DISPATCH1();
+    T1_LAND(target);
 }
 
 PN void t1_jumpi(ARGS) {
-    const bool taken = !sp[-1].is_zero();
-    if (taken) {
-        const Item* dst = resolve_jump(f, t0, t1, t2, t3);
-        if (dst == nullptr) [[unlikely]] FAIL(Status::BadJump);
+    if (!sp[-1].is_zero()) {
+        if ((t1 | t2 | t3) != 0) [[unlikely]] FAIL(Status::BadJump);
+        const uint64_t target = t0;
         sp -= 2;
         LOAD();
-        ip = dst;
-        DISPATCH1();
+        T1_LAND(target);
     }
     sp -= 2;
     LOAD();
     ip += 1;
     DISPATCH1();
+}
+
+// A forward static edge initially points to this stub. Once its
+// destination has compiled, patch the source immediate to jump there directly.
+PN void t1_link(ARGS) {
+    const uint32_t pc = static_cast<uint32_t>(ip[1].u);
+    if (const Item* block = f->t1_jump_map[pc]) {
+        ip[2].patch->target = block;
+        ip = block;
+        DISPATCH1();
+    }
+    if (!f->code_obj->is_jumpdest(pc)) [[unlikely]] FAIL(Status::BadJump);
+    ip = reinterpret_cast<const Item*>(f->code + pc);
+    DISPATCH0();
 }
 
 PN void t1_bad_jump(ARGS) { FAIL(Status::BadJump); }
@@ -1551,14 +1569,17 @@ struct Analyzer {
     const Tables& tbl;
     bool fusion;
 
-    Item* items = nullptr;
-    uint32_t item_count = 0;
-    uint32_t* jump_map = nullptr; // owned by the resulting Program
+    std::vector<Item> items;
+    std::vector<std::pair<uint32_t, uint32_t>> jumpdests; // full analyzer only: {pc, block index}
+#ifdef GUILLOTINE_TRACE
+    std::vector<std::pair<uint32_t, uint64_t>> fusion_keys;
+#endif
     struct Fixup {
         uint32_t item;   // index of the handler item
         uint32_t target; // bytecode pc of the jump target
         Handler bad;     // handler to substitute when the target is not a JUMPDEST
         uint32_t slot = 1; // offset of the target immediate from the handler item
+        uint32_t stub = 0; // cold edge handler appended after the region
     };
     std::vector<Fixup> fixups;
     uint32_t fused = 0;
@@ -1572,20 +1593,20 @@ struct Analyzer {
     int req = 0;
     int grow = 0;
 
-    Analyzer(const uint8_t* c, uint32_t n, Fork fork, bool fuse)
+    Analyzer(const uint8_t* c, uint32_t n, Fork fork, bool fuse, const Program& p)
         : code(c), size(n), info(op_table(fork)), tbl(tables()), fusion(fuse) {
-        // At most one handler and a two-item block header per byte, plus the final STOP.
-        const size_t capacity = 3 * static_cast<size_t>(n) + 16;
-        items = static_cast<Item*>(std::malloc(sizeof(Item) * capacity));
-        jump_map = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(n) + 1, sizeof(uint32_t)));
-        fixups.reserve(64);
+        items.reserve(p.partial ? 16 : 3 * static_cast<size_t>(n) + 16);
     }
 
-    ALWAYS_INLINE void emit(Handler h) { items[item_count++].fn = h; }
-    ALWAYS_INLINE void emit_u(uint64_t v) { items[item_count++].u = v; }
+    uint32_t count() const { return static_cast<uint32_t>(items.size()); }
+    ALWAYS_INLINE void emit(Handler h) { items.push_back(Item{.fn = h}); }
+    ALWAYS_INLINE void emit_u(uint64_t v) { items.push_back(Item{.u = v}); }
 
     void open_block() {
-        block_item = item_count;
+#ifdef GUILLOTINE_TRACE
+        trace::block_compiled();
+#endif
+        block_item = count();
         emit(t1_block);
         emit_u(0);
         open = true;
@@ -1627,7 +1648,7 @@ struct Analyzer {
 
     void emit_static_jump(Handler good, Handler bad, const u256& target) {
         const uint32_t pc = (target.fits_u64() && target.w[0] < size) ? static_cast<uint32_t>(target.w[0]) : UINT32_MAX;
-        fixups.push_back({item_count, pc, bad, 1});
+        fixups.push_back({count(), pc, bad, 1});
         emit(good);
         emit_u(0);
         ++fused;
@@ -1913,7 +1934,7 @@ struct Analyzer {
                         good = t1_dup_push_cmp_jumpi<Cmp::Gt, true>;
                         bad = t1_dup_push_cmp_jumpi<Cmp::Gt, false>;
                     }
-                    fixups.push_back({item_count, tpc, bad, 2});
+                    fixups.push_back({count(), tpc, bad, 2});
                     emit(good);
                     emit_u(v.w[0]);
                     emit_u(0);
@@ -1979,19 +2000,31 @@ struct Analyzer {
         }
     }
 
-    Program* run() {
+    const Item* run(Program& p, uint32_t start) {
         open_block();
-        uint32_t pc = 0;
+        uint32_t pc = start;
         while (pc < size) {
             const uint8_t o = code[pc];
 
+            if (p.partial && pc != start) {
+                // Only offset zero and JUMPDESTs are region entries. Each byte
+                // belongs to at most one region irrespective of compilation order.
+                if (!open) break;
+                if (o == op::JUMPDEST) {
+                    fixups.push_back({count(), pc, t1_bad_jump, 1});
+                    emit(t1_jump_static);
+                    emit_u(0);
+                    close_block();
+                    break;
+                }
+            }
             if (o == op::JUMPDEST) {
                 // A JUMPDEST starts a block; an empty open block is reused for it.
                 if (!open || block_ops != 0) {
                     close_block();
                     open_block();
                 }
-                jump_map[pc] = block_item + 1;
+                if (!p.partial) jumpdests.emplace_back(pc, block_item);
                 account(o);
                 ++pc;
                 continue;
@@ -2014,7 +2047,15 @@ struct Analyzer {
 
             if (fusion) {
                 bool ends_block = false, reopen = false;
+#ifdef GUILLOTINE_TRACE
+                const uint32_t handler = count();
+#endif
                 if (const uint32_t used = fuse(pc, ends_block, reopen)) {
+#ifdef GUILLOTINE_TRACE
+                    const auto key = items[handler].fn == t1_and_mask160
+                        ? trace::kMask160Fusion : trace::fusion_key(code, pc, pc + used);
+                    fusion_keys.emplace_back(handler, key);
+#endif
                     if (ends_block) {
                         close_block();
                         if (reopen) open_block();
@@ -2082,31 +2123,83 @@ struct Analyzer {
             }
             ++pc;
         }
-        // Running off the end of the code is STOP.
-        emit(op_stop<T1>);
-        close_block();
-
-        auto* p = new Program;
-        p->item_count = item_count;
-        auto* compact = static_cast<Item*>(std::realloc(items, sizeof(Item) * item_count));
-        p->items = compact ? compact : items;
-        p->code_size = size;
-        p->jump_map = jump_map;
-        p->fused = fused;
-        for (const Fixup& fx : fixups) {
-            const uint32_t idx = fx.target < size ? jump_map[fx.target] : 0;
-            if (idx != 0) p->items[fx.item + fx.slot].target = p->items + (idx - 1);
-            else p->items[fx.item].fn = fx.bad;
+        if (open) {
+            // A short final PUSH can advance past the end of the byte array.
+            emit(op_stop<T1>);
+            close_block();
         }
-        return p;
+        // Append stubs before taking addresses in this buffer. An edge can
+        // point into this region, a previously compiled region, or a stub.
+        if (p.partial) {
+            for (Fixup& fx : fixups) {
+                if (fx.target != start && fx.target < size && code[fx.target] == op::JUMPDEST &&
+                    !p.jump_map[fx.target]) {
+                    fx.stub = count();
+                    emit(t1_link);
+                    emit_u(fx.target);
+                    emit_u(0);
+                }
+            }
+        } else {
+            items.shrink_to_fit();
+        }
+        Item* base = p.regions.emplace_back(std::move(items)).data();
+        if (start == 0) p.entry = base;
+        if (p.partial && code[start] == op::JUMPDEST) p.jump_map[start] = base;
+        for (const auto& [pc, index] : jumpdests) p.jump_map[pc] = base + index;
+        for (const Fixup& fx : fixups) {
+            Item& immediate = base[fx.item + fx.slot];
+            if (fx.target < size && p.jump_map[fx.target]) {
+                immediate.target = p.jump_map[fx.target];
+            } else if (fx.stub) {
+                immediate.target = base + fx.stub;
+                base[fx.stub + 2].patch = &immediate;
+            } else {
+                base[fx.item].fn = fx.bad;
+            }
+        }
+#ifdef GUILLOTINE_TRACE
+        for (const auto& [index, key] : fusion_keys) p.trace_fusions.emplace(base + index, key);
+#endif
+        p.item_count += static_cast<uint32_t>(p.regions.back().size());
+        p.fused += fused;
+        return base;
     }
 };
 
+Program* new_program(uint32_t n, bool partial) {
+    auto* p = new Program;
+    p->code_size = n;
+    p->partial = partial;
+    p->jump_map = std::make_unique<const Item*[]>(n);
+    return p;
+}
+
+NOINLINE const Item* compile_region(Frame* f, uint32_t pc) {
+#ifdef GUILLOTINE_TRACE
+    trace::CompileTimer timer;
+    trace::promoted();
+#endif
+    Code& c = *f->code_obj;
+    TierCache& cache = *f->tier_cache;
+    if (!cache.program) cache.program = new_program(c.size, true);
+    Program& p = *cache.program;
+    Analyzer a(c.bytes, c.size, f->fork, cache.fusion_enabled(), p);
+    const Item* block = a.run(p, pc);
+    attach_program(f, &p);
+    return block;
+}
 } // namespace
 
 Program* analyze(const uint8_t* code, uint32_t size, Fork fork, bool fusion) {
-    Analyzer a(code, size, fork, fusion);
-    return a.run();
+#ifdef GUILLOTINE_TRACE
+    trace::CompileTimer timer;
+    trace::promoted();
+#endif
+    Program* p = new_program(size, false);
+    Analyzer a(code, size, fork, fusion, *p);
+    a.run(*p, 0);
+    return p;
 }
 
 void opstats_dump(std::FILE* out) {
@@ -2126,9 +2219,6 @@ void opstats_dump(std::FILE* out) {
 }
 
 void destroy_program(Program* p) noexcept {
-    if (p == nullptr) return;
-    std::free(p->items);
-    std::free(p->jump_map);
     delete p;
 }
 
@@ -2137,22 +2227,33 @@ void run_frame(Frame& f) {
     const size_t fk = static_cast<size_t>(f.fork);
     f.tbl0 = tbl.t0[fk];
     f.gas_tbl = tbl.gas[fk];
-    f.backedges = 0;
+    f.tier_cache = nullptr;
     f.prog = nullptr;
     u256* sp = f.stack - 1;
     Code* c = f.code_obj;
     const Evm& evm = *f.evm;
     if (evm.enable_tier1) {
-        const bool cached = c->program != nullptr && c->program_fork == f.fork;
-        if (cached || evm.eager_tier1 || ++c->calls > tier1_call_threshold(c->size)) {
-            const Program* p = ensure_program(&f);
-            p->items[0].fn(p->items, sp, f.gas, &f, 0, 0, 0, 0);
+        TierCache& cache = c->tiers.select(f.fork, evm.enable_fusion, evm.eager_tier1);
+        f.tier_cache = &cache;
+        const Item* entry = nullptr;
+        if (evm.eager_tier1) {
+            if (!cache.program) cache.program = analyze(c->bytes, c->size, f.fork, evm.enable_fusion);
+            attach_program(&f, cache.program);
+            entry = cache.program->entry;
+        } else if (f.code[0] != op::JUMPDEST) {
+            entry = visit_region(&f, 0);
+        }
+        if (entry) {
+#ifdef GUILLOTINE_TRACE
+            trace::scheduled(f, entry);
+#endif
+            entry->fn(entry, sp, f.gas, &f, 0, 0, 0, 0);
             return;
         }
-        f.backedge_limit = tier1_backedge_threshold(c->size);
-    } else {
-        f.backedge_limit = UINT32_MAX;
     }
+#ifdef GUILLOTINE_TRACE
+    trace::raw(f, f.code, sp, f.gas, {});
+#endif
     tbl.t0[fk][f.code[0]](reinterpret_cast<const Item*>(f.code), sp, f.gas, &f, 0, 0, 0, 0);
 }
 

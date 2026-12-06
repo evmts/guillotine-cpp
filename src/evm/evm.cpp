@@ -60,18 +60,35 @@ const char* tx_error_name(TxError e) noexcept {
 
 // ------------------------------------------------------------------ depth slots
 
-DepthSlot::DepthSlot() {
-    stack_alloc = static_cast<u256*>(std::aligned_alloc(64, sizeof(u256) * 1088));
+namespace {
+
+// Reserve enough contiguous words for depth 0..1024, including each frame's
+// cached-top sentinel. Untouched pages need no initialization. Taking the spare
+// out of TLS also isolates independent EVMs re-entered on the same thread.
+struct FreeStack {
+    void operator()(u256* p) const noexcept { std::free(p); }
+};
+using StackRegion = std::unique_ptr<u256, FreeStack>;
+thread_local StackRegion spare_stack;
+
+StackRegion take_stack() {
+    if (spare_stack) return std::move(spare_stack);
+    constexpr size_t words = 1025ull * 1025;
+    StackRegion region(static_cast<u256*>(std::malloc(words * sizeof(u256))));
+    if (!region) throw std::bad_alloc();
+    return region;
 }
 
+} // namespace
+
 DepthSlot::~DepthSlot() {
-    std::free(stack_alloc);
     std::free(mem);
 }
 
 DepthSlot& Evm::depth_slot(uint32_t depth) {
-    if (depth >= slots_.size()) [[unlikely]] slots_.resize(static_cast<size_t>(depth) + 1);
-    auto& p = slots_[depth];
+    if (depth == 0) return root_slot_;
+    if (depth > child_slots_.size()) [[unlikely]] child_slots_.resize(depth);
+    auto& p = child_slots_[depth - 1];
     if (!p) [[unlikely]] p = std::make_unique<DepthSlot>();
     return *p;
 }
@@ -134,7 +151,9 @@ Address create2_address(const Address& sender, const u256& salt, const Hash256& 
 CallResult Evm::run_code(const Message& msg, Account& acct, Code* code, bool) {
     DepthSlot& slot = depth_slot(msg.depth);
     Frame f;
-    f.stack = slot.stack_alloc + 1;
+    StackRegion root_stack;
+    if (!msg.stack_base) root_stack = take_stack();
+    f.stack = msg.stack_base ? msg.stack_base : root_stack.get() + 1;
     f.mem = slot.mem;
     f.mem_size = 0;
     f.evm = this;
@@ -160,6 +179,7 @@ CallResult Evm::run_code(const Message& msg, Account& acct, Code* code, bool) {
     f.is_static = msg.is_static;
 
     run_frame(f);
+    if (root_stack) spare_stack = std::move(root_stack);
 
     CallResult r;
     r.status = f.status;
@@ -188,6 +208,10 @@ CallResult Evm::call(const Message& msg) {
     }
 
     if (precompiles::is_precompile(fork, msg.code_address.b)) {
+#ifdef GUILLOTINE_TRACE
+        if (trace::active && trace::active->pass == trace::Pass::Dispatches)
+            ++trace::active->precompiles[unsigned(msg.code_address.b[18]) * 256 + msg.code_address.b[19]];
+#endif
         DepthSlot& slot = depth_slot(msg.depth);
         const auto pr = precompiles::execute(fork, msg.code_address.b, ByteView(msg.input, msg.input_size),
                                              static_cast<uint64_t>(msg.gas), slot.out);

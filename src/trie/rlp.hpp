@@ -1,21 +1,34 @@
 // RLP encoding helpers (append-style).
 #pragma once
+#include <bit>
 #include <cstdint>
 
 #include "base/types.hpp"
 
 namespace guillotine::rlp {
 
-inline void append_length(Bytes& out, size_t len, uint8_t short_base) {
+inline size_t prefix_size(size_t len) noexcept {
+    return len < 56 ? 1 : 1 + (std::bit_width(len) + 7) / 8;
+}
+
+inline uint8_t* write_length(uint8_t* dst, size_t len, uint8_t short_base) noexcept {
     if (len < 56) {
-        out.push_back(static_cast<uint8_t>(short_base + len));
-        return;
+        *dst++ = static_cast<uint8_t>(short_base + len);
+        return dst;
     }
-    uint8_t buf[8];
-    int n = 0;
-    for (size_t v = len; v != 0; v >>= 8) buf[n++] = static_cast<uint8_t>(v);
-    out.push_back(static_cast<uint8_t>(short_base + 55 + n));
-    while (n > 0) out.push_back(buf[--n]);
+    const size_t bytes = (std::bit_width(len) + 7) / 8;
+    *dst++ = static_cast<uint8_t>(short_base + 55 + bytes);
+    for (size_t i = bytes; i != 0; --i) {
+        dst[i - 1] = static_cast<uint8_t>(len);
+        len >>= 8;
+    }
+    return dst + bytes;
+}
+
+inline void append_length(Bytes& out, size_t len, uint8_t short_base) {
+    uint8_t buf[1 + sizeof(size_t)];
+    const auto end = write_length(buf, len, short_base);
+    out.insert(out.end(), buf, end);
 }
 
 inline void encode_bytes(Bytes& out, const uint8_t* data, size_t len) {
@@ -24,7 +37,7 @@ inline void encode_bytes(Bytes& out, const uint8_t* data, size_t len) {
         return;
     }
     append_length(out, len, 0x80);
-    out.insert(out.end(), data, data + len);
+    if (len != 0) out.insert(out.end(), data, data + len);
 }
 inline void encode_bytes(Bytes& out, ByteView v) { encode_bytes(out, v.data(), v.size()); }
 

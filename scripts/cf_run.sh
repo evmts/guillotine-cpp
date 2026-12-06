@@ -53,7 +53,7 @@ if [[ "$NEED_BENCH" == "1" ]]; then
   P4=$!
 fi
 if [[ "$NEED_HILLCLIMB" == "1" ]]; then
-  (curl -fsS "$HC_URL" | zstd -dcq | tar -xf - -C /tmp/hillclimb || true) &
+  (curl -fsS "$HC_URL" | zstd -dcq | tar -xf - -C /tmp/hillclimb) &
   P5=$!
 fi
 if [[ "$USE_BUILD_CACHE" == "1" ]]; then

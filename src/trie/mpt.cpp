@@ -114,18 +114,8 @@ Hash256 state_root(const State& state) {
 }
 
 Hash256 logs_hash(const State& state) {
-    Bytes all, one, topics;
-    for (const LogEntry& l : state.logs) {
-        one.clear();
-        topics.clear();
-        rlp::encode_bytes(one, l.address.b, 20);
-        for (unsigned i = 0; i < l.topic_count; ++i) rlp::encode_bytes(topics, l.topics[i].b, 32);
-        rlp::encode_list(one, topics);
-        rlp::encode_bytes(one, state.log_data.data() + l.data_offset, l.data_size);
-        rlp::encode_list(all, one);
-    }
     Bytes encoded;
-    rlp::encode_list(encoded, all);
+    rlp::encode_list(encoded, state.encoded_logs());
     return keccak(encoded);
 }
 

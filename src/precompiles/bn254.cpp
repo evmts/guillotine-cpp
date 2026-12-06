@@ -110,21 +110,22 @@ bool run_bn254_pairing(Bytes in, Out& out) noexcept {
     const size_t k = in.size() / 192;
     thread_local std::vector<mclBnG1> ps;
     thread_local std::vector<mclBnG2> qs;
-    ps.clear();
-    qs.clear();
+    size_t pairs = 0;
     for (size_t i = 0; i < k; ++i) {
         const uint8_t* pair = in.data() + 192 * i;
-        mclBnG1 p;
-        mclBnG2 q;
-        if (!read_g1(p, pair) || !read_g2(q, pair + 64)) return false;
-        if (mclBnG1_isZero(&p) || mclBnG2_isZero(&q)) continue; // e(O, Q) = e(P, O) = 1
-        ps.push_back(p);
-        qs.push_back(q);
+        // Decode directly into the inputs of the shared Miller loop. Even
+        // when one point is infinity the other must pass subgroup validation.
+        if (pairs == ps.size()) {
+            ps.emplace_back();
+            qs.emplace_back();
+        }
+        if (!read_g1(ps[pairs], pair) || !read_g2(qs[pairs], pair + 64)) return false;
+        if (!mclBnG1_isZero(&ps[pairs]) && !mclBnG2_isZero(&qs[pairs])) ++pairs;
     }
     bool one = true;
-    if (!ps.empty()) {
+    if (pairs != 0) {
         mclBnGT f, e;
-        mclBn_millerLoopVec(&f, ps.data(), qs.data(), ps.size());
+        mclBn_millerLoopVec(&f, ps.data(), qs.data(), pairs);
         mclBn_finalExp(&e, &f);
         one = mclBnGT_isOne(&e) == 1;
     }

@@ -66,7 +66,7 @@ Out run_mode(Fork fork, const Bytes& code, const Bytes& calldata, Mode mode, uin
     if (r.output_size != 0) o.output.assign(r.output, r.output + r.output_size);
     o.root = state_root(st);
     o.slot0 = st.get_storage(addr(0xcc), u256{0});
-    o.logs = st.logs.size();
+    o.logs = st.log_count;
     return o;
 }
 
@@ -400,5 +400,37 @@ TEST_CASE(evm_tiers_agree_on_random_programs) {
         Bytes calldata(next() % 70, 0);
         for (auto& b : calldata) b = static_cast<uint8_t>(next());
         (void)run(fork, code, calldata, 60000 + next() % 100000, callee);
+    }
+}
+
+TEST_CASE(evm_thread_stack_isolates_reentrant_roots) {
+    State st;
+    Evm evm(st, Fork::Cancun);
+    // BLOCKHASH calls the embedding application while 0x1234 is live below TOS.
+    const Bytes code = hex("611234600140505f5260205ff3");
+    st.create_genesis_account(addr(0xcc), 1, {}, code);
+    evm.block.number = 2;
+    evm.block.block_hash = [](void*, uint64_t) -> Hash256 {
+        // A second EVM on the same thread fills a full frame while the first is suspended.
+        State inner_state;
+        Bytes inner_code(1024, op::PUSH0);
+        inner_code.push_back(op::STOP);
+        inner_state.create_genesis_account(addr(0xdd), 1, {}, inner_code);
+        Evm inner(inner_state, Fork::Cancun);
+        Message inner_msg;
+        inner_msg.code_address = inner_msg.recipient = addr(0xdd);
+        inner_msg.gas = 10000;
+        CHECK_EQ(inner.call(inner_msg).status, Status::Success);
+        return {};
+    };
+    Message msg;
+    msg.code_address = msg.recipient = addr(0xcc);
+    msg.gas = 10000;
+    for (bool eager : {false, true}) {
+        evm.eager_tier1 = eager;
+        const CallResult result = evm.call(msg);
+        CHECK_EQ(result.status, Status::Success);
+        CHECK_EQ(result.output_size, 32u);
+        if (result.output_size == 32) CHECK_EQ(u256::from_be(result.output), u256{0x1234});
     }
 }

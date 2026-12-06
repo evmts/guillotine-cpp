@@ -1,5 +1,9 @@
 #include "state/state.hpp"
 
+#include <stdexcept>
+
+#include "trie/rlp.hpp"
+
 namespace guillotine {
 
 Account& State::insert(const Address& a) {
@@ -38,7 +42,7 @@ void State::revert(const Checkpoint& cp) noexcept {
         Account& a = *e.acct;
         switch (e.kind) {
         case Kind::Storage: a.storage.at(e.idx).value = e.prev; break;
-        case Kind::Transient: a.transient.at(e.idx).value = e.prev; break;
+        case Kind::Transient: a.storage.at(e.idx).transient = e.prev; break;
         case Kind::WarmSlot: a.storage.at(e.idx).warm_epoch = 0; break;
         case Kind::WarmAccount: a.warm_epoch = 0; break;
         case Kind::Balance: a.balance = e.prev; break;
@@ -66,9 +70,37 @@ void State::revert(const Checkpoint& cp) noexcept {
         graveyard_.clear();
         code_keepalive_.clear();
     }
-    logs.resize(cp.log_count);
-    log_data.resize(cp.log_data_size);
+    log_count = cp.log_count;
+    log_payload_.resize(cp.log_payload_size);
     refund = cp.refund;
+}
+
+void State::add_log(const Address& addr, std::span<const u256> stack_topics, const uint8_t* data, size_t size) {
+    const size_t topics_size = 33 * stack_topics.size();
+    const size_t data_prefix = size == 1 && data[0] < 0x80 ? 0 : rlp::prefix_size(size);
+    const size_t body_prefix = 21 + rlp::prefix_size(topics_size) + topics_size + data_prefix;
+    const size_t old_size = log_payload_.size();
+    if (size > log_payload_.max_size() - body_prefix) throw std::length_error("log too large");
+    const size_t body_size = body_prefix + size;
+    const size_t entry_size = rlp::prefix_size(body_size) + body_size;
+    if (entry_size > log_payload_.max_size() - old_size) throw std::length_error("log buffer too large");
+    const size_t new_size = old_size + entry_size;
+    log_payload_.resize_and_overwrite(new_size, [&](char* buffer, size_t) noexcept {
+        auto* out = reinterpret_cast<uint8_t*>(buffer) + old_size;
+        out = rlp::write_length(out, body_size, 0xc0);
+        *out++ = 0x94;
+        std::memcpy(out, addr.b, sizeof(addr.b));
+        out = rlp::write_length(out + sizeof(addr.b), topics_size, 0xc0);
+        for (auto topic = stack_topics.rbegin(); topic != stack_topics.rend(); ++topic) {
+            *out++ = 0xa0;
+            topic->to_be(out);
+            out += 32;
+        }
+        if (data_prefix) out = rlp::write_length(out, size, 0x80);
+        if (size) std::memcpy(out, data, size);
+        return new_size;
+    });
+    ++log_count;
 }
 
 void State::destroy(Account& a) {

@@ -48,11 +48,12 @@ target_link_libraries(guillotine_precompiles PUBLIC
   ${EVM_DEPS}/lib/libmcl.a
   gmp crypto pthread m)
 
-add_library(guillotine_core STATIC
+set(CORE_SOURCES
   src/state/state.cpp
   src/evm/evm.cpp
   src/evm/interp.cpp
   src/trie/mpt.cpp)
+add_library(guillotine_core STATIC ${CORE_SOURCES})
 target_include_directories(guillotine_core PUBLIC src)
 target_link_libraries(guillotine_core PUBLIC guillotine_precompiles)
 
@@ -64,6 +65,14 @@ add_executable(guillotine-cpp-eest src/tools/eest_main.cpp)
 target_include_directories(guillotine-cpp-eest SYSTEM PRIVATE ${EVM_DEPS}/include)
 target_link_libraries(guillotine-cpp-eest PRIVATE guillotine_core ${EVM_DEPS}/lib/libyyjson.a)
 
+# Build the same sources under a separate namespace for opt-in observation. The
+# regular interpreter contains no observer, dispatch branch or profile metadata.
+add_library(guillotine_observed STATIC
+  ${CORE_SOURCES} ${PRECOMPILE_SOURCES} src/crypto/keccak.cpp src/tools/bench_trace.cpp)
+target_compile_definitions(guillotine_observed PRIVATE GUILLOTINE_TRACE guillotine=guillotine_observed)
+target_include_directories(guillotine_observed PRIVATE src)
+target_link_libraries(guillotine_observed PRIVATE guillotine_precompiles ${EVM_DEPS}/lib/libyyjson.a)
+
 add_executable(guillotine-cpp-bench src/tools/bench_main.cpp)
 target_include_directories(guillotine-cpp-bench SYSTEM PRIVATE ${EVM_DEPS}/include)
-target_link_libraries(guillotine-cpp-bench PRIVATE guillotine_core ${EVM_DEPS}/lib/libyyjson.a)
+target_link_libraries(guillotine-cpp-bench PRIVATE guillotine_observed guillotine_core ${EVM_DEPS}/lib/libyyjson.a)

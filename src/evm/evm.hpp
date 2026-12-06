@@ -137,6 +137,7 @@ struct Message {
     u256 salt;                 // CREATE2
     Code* code = nullptr;      // resolved code to execute (CALL family); null: load from code_address
     bool code_resolved = false;
+    u256* stack_base = nullptr; // nested interpreter calls borrow the unused tail of their parent's region
 };
 
 struct CallResult {
@@ -151,13 +152,12 @@ class Evm;
 struct Program;
 union Item;
 
-// Per-call-depth pooled resources: the 1024-word stack and the frame memory.
+// Per-call-depth frame memory and precompile output.
 struct DepthSlot {
-    u256* stack_alloc = nullptr; // stack_alloc[1] is element 0; element -1 is slack for the cached top
     uint8_t* mem = nullptr;
     uint64_t mem_cap = 0;
     Bytes out; // precompile output buffer
-    DepthSlot();
+    DepthSlot() = default;
     ~DepthSlot();
     DepthSlot(const DepthSlot&) = delete;
     DepthSlot& operator=(const DepthSlot&) = delete;
@@ -165,6 +165,12 @@ struct DepthSlot {
 
 // One executing call frame. Hot fields first.
 struct Frame {
+#ifdef GUILLOTINE_TRACE
+    // Child frames have independent opcode history. A parent resumes its
+    // history after returning from a child.
+    uint32_t trace_recent = 0;
+    uint8_t trace_recent_length = 0;
+#endif
     u256* stack; // element 0
     uint8_t* mem;
     uint64_t mem_size; // bytes, a multiple of 32
@@ -175,9 +181,9 @@ struct Frame {
     Account* acct;
     const uint8_t* code;
     Code* code_obj;
+    TierCache* tier_cache;
     Program* prog;
-    const Item* t1_items;        // Tier 1: the program's item stream
-    const uint32_t* t1_jump_map; // Tier 1: pc -> 1 + block item index
+    const Item* const* t1_jump_map; // Tier 1: pc -> compiled JUMPDEST block
     const uint8_t* input;
     uint64_t input_size;
     const uint8_t* ret_data; // return data of the last sub-call
@@ -191,8 +197,6 @@ struct Frame {
     Address caller;
     uint32_t code_size;
     uint32_t depth;
-    uint32_t backedges;
-    uint32_t backedge_limit; // taken backward jumps before a Tier 0 frame promotes
     Fork fork;
     Status status;
     bool is_static;
@@ -244,7 +248,8 @@ private:
     CallResult run_code(const Message& msg, Account& acct, Code* code, bool is_create);
     int64_t apply_authorizations(const Transaction& tx);
 
-    std::vector<std::unique_ptr<DepthSlot>> slots_;
+    DepthSlot root_slot_;
+    std::vector<std::unique_ptr<DepthSlot>> child_slots_;
 
 };
 

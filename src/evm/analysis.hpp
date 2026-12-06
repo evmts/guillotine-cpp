@@ -1,6 +1,11 @@
 // Tier 1 dispatch schedule: a flat stream of handler pointers with inline immediates.
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <vector>
+#ifdef GUILLOTINE_TRACE
+#include <unordered_map>
+#endif
 
 #include "base/fork.hpp"
 #include "base/types.hpp"
@@ -30,15 +35,23 @@ union Item {
     Handler fn;
     uint64_t u;
     const Item* target;
+    Item* patch;
     BlockInfo blk;
 };
 static_assert(sizeof(Item) == 8);
 
 struct Program {
-    Item* items = nullptr;
+#ifdef GUILLOTINE_TRACE
+    // Fused handler address -> packed constituent opcodes (PUSH widths normalized).
+    std::unordered_map<const Item*, uint64_t> trace_fusions;
+#endif
+    // Region buffers retain their addresses while nested calls compile more code.
+    std::vector<std::vector<Item>> regions;
     uint32_t item_count = 0;
-    // pc -> 1 + index of the block item of the JUMPDEST at pc; 0 when pc is not a JUMPDEST.
-    uint32_t* jump_map = nullptr;
+    const Item* entry = nullptr; // block at offset 0, which need not be a JUMPDEST
+    bool partial = false;
+    // Direct links for compiled JUMPDESTs only.
+    std::unique_ptr<const Item*[]> jump_map;
     uint32_t code_size = 0;
     uint32_t fused = 0; // superinstructions emitted (observability)
 };

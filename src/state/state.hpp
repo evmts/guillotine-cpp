@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <deque>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "base/fork.hpp"
@@ -22,6 +23,8 @@ struct Slot {
     u256 key;
     u256 value;
     u256 original;       // value at the start of the transaction; valid when orig_epoch == epoch
+    u256 transient;      // live when transient_epoch == epoch
+    uint32_t transient_epoch;
     uint32_t warm_epoch; // accessed in the transaction when == epoch
     uint32_t orig_epoch;
 };
@@ -36,29 +39,32 @@ public:
         return x * 0x9E3779B97F4A7C15ULL;
     }
 
-    // Index of the slot for `key`, or -1.
-    [[gnu::always_inline]] int64_t find(const u256& key) const noexcept {
-        if (slots_.empty()) return -1;
-        const uint64_t mask = index_.size() - 1;
-        for (uint64_t i = hash(key) >> shift_;; i = (i + 1) & mask) {
-            const uint32_t e = index_[i];
-            if (e == 0) return -1;
-            if (slots_[e - 1].key == key) return e - 1;
-        }
+    static constexpr uint32_t missing = UINT32_MAX;
+
+    int64_t find(const u256& key) const noexcept {
+        if (index_.empty()) return -1;
+        return static_cast<int64_t>(index_[bucket(key, hash(key))]) - 1;
     }
 
-    // Index of the slot for `key`, inserting a zero slot when absent.
-    [[gnu::always_inline]] uint32_t get(const u256& key) {
+    // The first 64 index cells cache recent dense indices. They follow the
+    // table on account destruction/rollback and occupy no space on empty accounts.
+    template <bool Insert = true>
+    [[gnu::always_inline]] uint32_t lookup(const u256& key) {
+        const uint64_t h = hash(key);
         if (!index_.empty()) [[likely]] {
-            const uint64_t mask = index_.size() - 1;
-            for (uint64_t i = hash(key) >> shift_;; i = (i + 1) & mask) {
-                const uint32_t e = index_[i];
-                if (e == 0) break;
-                if (slots_[e - 1].key == key) return e - 1;
+            auto& line = index_[h >> 58];
+            if (line && slots_[line - 1].key == key) [[likely]] return line - 1;
+            const auto pos = bucket(key, h);
+            if (const uint32_t id = index_[pos]) {
+                line = id;
+                return id - 1;
             }
-        }
-        return insert(key);
+            if constexpr (Insert) return insert(key, h, pos);
+        } else if constexpr (Insert) return insert(key, h, 0);
+        return missing;
     }
+
+    [[gnu::always_inline]] uint32_t get(const u256& key) { return lookup(key); }
 
     Slot& at(uint32_t i) noexcept { return slots_[i]; }
     const std::vector<Slot>& slots() const noexcept { return slots_; }
@@ -78,29 +84,39 @@ public:
     }
 
 private:
-    [[gnu::noinline]] uint32_t insert(const u256& key) {
-        if ((slots_.size() + 1) * 2 > index_.size()) grow();
-        slots_.push_back(Slot{key, {}, {}, 0, 0});
-        const uint32_t id = static_cast<uint32_t>(slots_.size());
-        place(key, id);
+    static constexpr size_t memo_size = 64;
+    size_t bucket(const u256& key, uint64_t hash_value) const noexcept {
+        const size_t mask = index_.size() - memo_size - 1;
+        size_t pos = hash_value >> shift_;
+        const auto* table = index_.data() + memo_size;
+        while (table[pos] && slots_[table[pos] - 1].key != key) pos = (pos + 1) & mask;
+        return memo_size + pos;
+    }
+
+    [[gnu::noinline]] uint32_t insert(const u256& key, uint64_t h, size_t pos) {
+        if (index_.empty() || (slots_.size() + 1) * 2 > index_.size() - memo_size) {
+            grow();
+            pos = bucket(key, h);
+        }
+        const uint32_t id = static_cast<uint32_t>(slots_.size()) + 1;
+        slots_.push_back(Slot{.key = key, .value = {}, .original = {}, .transient = {},
+                              .transient_epoch = 0, .warm_epoch = 0, .orig_epoch = 0});
+        index_[pos] = id;
+        index_[h >> 58] = id;
         return id - 1;
     }
-    void place(const u256& key, uint32_t id) noexcept {
-        const uint64_t mask = index_.size() - 1;
-        uint64_t i = hash(key) >> shift_;
-        while (index_[i] != 0) i = (i + 1) & mask;
-        index_[i] = id;
-    }
+
     void grow() {
-        const size_t n = index_.empty() ? 16 : index_.size() * 2;
+        const size_t n = index_.empty() ? 16 : (index_.size() - memo_size) * 2;
         shift_ = static_cast<unsigned>(64 - std::countr_zero(n));
-        index_.assign(n, 0);
-        for (uint32_t i = 0; i < slots_.size(); ++i) place(slots_[i].key, i + 1);
+        index_.assign(memo_size + n, 0);
+        for (uint32_t i = 0; i < slots_.size(); ++i)
+            index_[bucket(slots_[i].key, hash(slots_[i].key))] = i + 1;
     }
 
     std::vector<Slot> slots_;
-    std::vector<uint32_t> index_; // power-of-two table of slot index + 1; 0 marks an empty cell
-    unsigned shift_ = 60;         // 64 - log2(index_.size())
+    std::vector<uint32_t> index_; // memo, then power-of-two hash table. Zero denotes an empty cell.
+    unsigned shift_ = 60;         // 64 - log2(number of hash buckets)
 };
 
 struct Account {
@@ -114,7 +130,6 @@ struct Account {
     uint32_t destructed_epoch = 0; // scheduled for destruction in this transaction
     uint32_t touched_epoch = 0;    // EIP-161 touched in this transaction
     SlotStore storage;
-    SlotStore transient; // EIP-1153; a slot is live when its orig_epoch == epoch
 
     bool has_code() const noexcept { return code.size() != 0; }
     // EIP-161 emptiness.
@@ -122,18 +137,10 @@ struct Account {
     Hash256 code_hash() const noexcept { return has_code() ? code->hash() : empty_code_hash(); }
 };
 
-struct LogEntry {
-    Address address;
-    uint8_t topic_count;
-    Hash256 topics[4];
-    uint32_t data_offset; // into State::log_data
-    uint32_t data_size;
-};
-
 struct Checkpoint {
-    uint32_t journal_size;
-    uint32_t log_count;
-    uint32_t log_data_size;
+    size_t journal_size;
+    size_t log_count;
+    size_t log_payload_size;
     int64_t refund;
 };
 
@@ -146,8 +153,10 @@ public:
     Fork fork = Fork::Osaka;
     uint32_t epoch = 1;
     int64_t refund = 0;
-    std::vector<LogEntry> logs;
-    Bytes log_data;
+    size_t log_count = 0;
+    ByteView encoded_logs() const noexcept {
+        return {reinterpret_cast<const uint8_t*>(log_payload_.data()), log_payload_.size()};
+    }
     // ------------------------------------------------------------ accounts
 
     [[gnu::always_inline]] Account* find(const Address& a) const noexcept {
@@ -180,8 +189,8 @@ public:
     void begin_transaction() noexcept {
         ++epoch;
         refund = 0;
-        logs.clear();
-        log_data.clear();
+        log_count = 0;
+        log_payload_.clear();
         touched_.clear();
         destructed_.clear();
     }
@@ -194,8 +203,7 @@ public:
     }
 
     Checkpoint checkpoint() const noexcept {
-        return {static_cast<uint32_t>(journal_.size()), static_cast<uint32_t>(logs.size()),
-                static_cast<uint32_t>(log_data.size()), refund};
+        return {journal_.size(), log_count, log_payload_.size(), refund};
     }
 
     void revert(const Checkpoint& cp) noexcept;
@@ -250,20 +258,20 @@ public:
         return i < 0 ? u256{} : a->storage.slots()[static_cast<size_t>(i)].value;
     }
 
-    [[gnu::always_inline]] u256 tload(Account& a, const u256& key) const noexcept {
-        const int64_t i = a.transient.find(key);
-        if (i < 0) return {};
-        const Slot& s = a.transient.slots()[static_cast<size_t>(i)];
-        return s.orig_epoch == epoch ? s.value : u256{};
+    [[gnu::always_inline]] u256 tload(Account& a, const u256& key) {
+        const uint32_t idx = a.storage.lookup<false>(key);
+        if (idx == SlotStore::missing) return {};
+        const Slot& s = a.storage.at(idx);
+        return s.transient_epoch == epoch ? s.transient : u256{};
     }
 
     [[gnu::always_inline]] void tstore(Account& a, const u256& key, const u256& value) {
-        const uint32_t idx = a.transient.get(key);
-        Slot& s = a.transient.at(idx);
-        const u256 prev = s.orig_epoch == epoch ? s.value : u256{};
+        const uint32_t idx = a.storage.get(key);
+        Slot& s = a.storage.at(idx);
+        const u256 prev = s.transient_epoch == epoch ? s.transient : u256{};
         journal_.push({Kind::Transient, idx, &a, prev});
-        s.value = value;
-        s.orig_epoch = epoch;
+        s.transient = value;
+        s.transient_epoch = epoch;
     }
 
     // ------------------------------------------------------------ account mutation
@@ -326,16 +334,7 @@ public:
 
     // ------------------------------------------------------------ logs
 
-    void add_log(const Address& addr, const u256* topics, unsigned topic_count, const uint8_t* data, size_t size) {
-        LogEntry e;
-        e.address = addr;
-        e.topic_count = static_cast<uint8_t>(topic_count);
-        for (unsigned i = 0; i < topic_count; ++i) topics[i].to_be(e.topics[i].b);
-        e.data_offset = static_cast<uint32_t>(log_data.size());
-        e.data_size = static_cast<uint32_t>(size);
-        if (size != 0) log_data.insert(log_data.end(), data, data + size);
-        logs.push_back(e);
-    }
+    void add_log(const Address& addr, std::span<const u256> stack_topics, const uint8_t* data, size_t size);
 
     // ------------------------------------------------------------ setup helpers (not journaled)
 
@@ -383,6 +382,7 @@ private:
 
     [[gnu::noinline]] Account& insert(const Address& a);
 
+    std::string log_payload_; // concatenated RLP entries, without the outer list prefix
     std::vector<Account*> table_;
     std::deque<Account> pool_;
     // The UndoLog: an append-only array whose push is a bounds check and a store.

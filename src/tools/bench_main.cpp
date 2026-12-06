@@ -24,71 +24,18 @@
 #include "evm/evm.hpp"
 #include "state/state.hpp"
 #include "trie/mpt.hpp"
+#include "tools/bench_case.hpp"
 
 using namespace guillotine;
 
 namespace {
 
-struct Options {
-    std::string workload;
-    std::string engine = "guillotine-cpp";
-    std::string mode = "warm";
-    size_t warmup = 20;
-    size_t min_samples = 15;
-    size_t max_samples = 200;
-    uint64_t target_ms = 1500;
-};
+using namespace guillotine::bench;
+using bench_cli::Options;
+using bench_cli::Outcome;
 
 Options g_opts;
 int g_exit = 0;
-
-std::string_view str(yyjson_val* v) {
-    if (v == nullptr || !yyjson_is_str(v)) return {};
-    return {yyjson_get_str(v), yyjson_get_len(v)};
-}
-
-u256 word(yyjson_val* v) {
-    u256 out;
-    if (v == nullptr) return out;
-    if (yyjson_is_str(v)) {
-        parse_hex_u256(str(v), out);
-        return out;
-    }
-    return u256{yyjson_get_uint(v)};
-}
-
-Address address(yyjson_val* v) {
-    Address a;
-    parse_hex_address(str(v), a);
-    return a;
-}
-
-Bytes bytes(yyjson_val* v) {
-    Bytes b;
-    parse_hex(str(v), b);
-    return b;
-}
-
-bool parse_fork(std::string_view s, Fork& out) {
-    static const struct {
-        const char* name;
-        Fork fork;
-    } names[] = {
-        {"FRONTIER", Fork::Frontier},   {"HOMESTEAD", Fork::Homestead}, {"TANGERINE", Fork::TangerineWhistle},
-        {"SPURIOUS_DRAGON", Fork::SpuriousDragon}, {"BYZANTIUM", Fork::Byzantium},
-        {"CONSTANTINOPLE", Fork::Constantinople},  {"PETERSBURG", Fork::Petersburg}, {"ISTANBUL", Fork::Istanbul},
-        {"BERLIN", Fork::Berlin},       {"LONDON", Fork::London},       {"MERGE", Fork::Paris},
-        {"PARIS", Fork::Paris},         {"SHANGHAI", Fork::Shanghai},   {"CANCUN", Fork::Cancun},
-        {"PRAGUE", Fork::Prague},       {"OSAKA", Fork::Osaka},
-    };
-    for (const auto& n : names) {
-        if (s == n.name) {
-            out = n.fork;
-            return true;
-        }
-    }
-    return false;
-}
 
 uint64_t now_ns() {
     return static_cast<uint64_t>(
@@ -138,103 +85,53 @@ void run() {
         return;
     }
 
-    // ---- state
-    State st;
-    yyjson_val* accounts = yyjson_obj_get(root, "accounts");
-    for (size_t i = 0, n = yyjson_arr_size(accounts); i < n; ++i) {
-        yyjson_val* acc = yyjson_arr_get(accounts, i);
-        const Bytes code = bytes(yyjson_obj_get(acc, "code"));
-        Account& a = st.create_genesis_account(address(yyjson_obj_get(acc, "address")),
-                                               word(yyjson_obj_get(acc, "nonce")).w[0],
-                                               word(yyjson_obj_get(acc, "balance")), code);
-        yyjson_val* storage = yyjson_obj_get(acc, "storage");
-        for (size_t k = 0, kn = yyjson_arr_size(storage); k < kn; ++k) {
-            yyjson_val* kv = yyjson_arr_get(storage, k);
-            st.set_genesis_storage(a, word(yyjson_arr_get(kv, 0)), word(yyjson_arr_get(kv, 1)));
-        }
+    if (!g_opts.trace.empty()) {
+        g_exit = bench_cli::write_trace(root, g_opts, 0, 0, nullptr);
+        return;
     }
-
-    // ---- block and transaction
-    yyjson_val* blk = yyjson_obj_get(root, "block");
-    BlockContext block;
-    block.number = word(yyjson_obj_get(blk, "number")).w[0];
-    block.timestamp = word(yyjson_obj_get(blk, "timestamp")).w[0];
-    block.coinbase = address(yyjson_obj_get(blk, "coinbase"));
-    block.base_fee = word(yyjson_obj_get(blk, "basefee"));
-    block.prevrandao = word(yyjson_obj_get(blk, "prevrandao"));
-    block.gas_limit = word(yyjson_obj_get(blk, "gas_limit")).w[0];
-    block.chain_id = word(yyjson_obj_get(blk, "chain_id"));
-    block.blob_base_fee = u256{1};
-
-    yyjson_val* txj = yyjson_obj_get(root, "tx");
-    Transaction tx;
-    tx.sender = address(yyjson_obj_get(txj, "caller"));
-    const std::string_view to = str(yyjson_obj_get(txj, "to"));
-    if (!to.empty() && to != "0x") tx.to = address(yyjson_obj_get(txj, "to"));
-    tx.value = word(yyjson_obj_get(txj, "value"));
-    tx.data = bytes(yyjson_obj_get(txj, "input"));
-    tx.gas_limit = word(yyjson_obj_get(txj, "gas_limit")).w[0];
-    tx.gas_price = word(yyjson_obj_get(txj, "gas_price"));
-    tx.nonce = st.get(tx.sender).nonce;
-    yyjson_val* access = yyjson_obj_get(txj, "access_list");
-    for (size_t i = 0, n = yyjson_arr_size(access); i < n; ++i) {
-        yyjson_val* e = yyjson_arr_get(access, i);
-        AccessListEntry entry;
-        entry.address = address(yyjson_obj_get(e, "address"));
-        yyjson_val* keys = yyjson_obj_get(e, "storage_keys");
-        for (size_t k = 0, kn = yyjson_arr_size(keys); k < kn; ++k) entry.keys.push_back(word(yyjson_arr_get(keys, k)));
-        tx.access_list.push_back(std::move(entry));
-    }
-    if (!tx.access_list.empty()) tx.type = TxType::AccessList;
-
-    const auto configure = [&](Evm& evm) {
-        evm.block = block;
-        evm.enable_fusion = !nofusion;
-        evm.enable_tier1 = !tier0;
-    };
-
-    struct Outcome {
-        bool ok;
-        uint64_t gas_used;
-        Bytes output;
-        std::string reason;
-    };
-    // Executes the transaction once and rolls the state back to the pre-state snapshot.
-    const auto execute = [&](Evm& evm) -> Outcome {
-        const Checkpoint cp = evm.state.checkpoint();
-        const TxResult r = evm.transact(tx);
-        Outcome o{r.error == TxError::None && r.status == Status::Success, r.gas_used, {}, {}};
-        if (r.error != TxError::None) o.reason = std::string("invalid transaction: ") + tx_error_name(r.error);
-        else if (r.status != Status::Success) o.reason = std::string("execution failed: ") + status_name(r.status);
-        if (r.output_size != 0) o.output.assign(r.output, r.output + r.output_size);
-        evm.state.revert(cp);
-        return o;
-    };
-
-    // Preserve decoded genesis independently of any mutations made by preflight.
-    const auto seed = [&](State& dst) {
-        for (const Account& a : st.accounts()) {
-            if (!a.exists) continue;
-            const Code* code = a.code.get();
-            const ByteView bytes = code ? ByteView(code->bytes, code->size) : ByteView{};
-            Account& copy = dst.create_genesis_account(a.addr, a.nonce, a.balance, bytes);
-            copy.storage = a.storage;
-        }
-    };
+    Workload work(root, g_opts.engine);
     State warm_state;
-    seed(warm_state);
+    work.seed(warm_state);
     auto warm_evm = std::make_unique<Evm>(warm_state, fork);
-    configure(*warm_evm);
+    work.configure(*warm_evm);
 
     // ---- preflight
     const uint64_t preflight_start = now_ns();
-    const Outcome pre = execute(*warm_evm);
+    const Outcome pre = work.execute(*warm_evm);
     const uint64_t preflight_ns = now_ns() - preflight_start;
+    if (!g_opts.profile.empty()) {
+        // Match the ordinary sample lifecycle. In warm mode replay exactly the same
+        // number of preparatory transactions on the separate observed machine.
+        size_t warm_runs = 0;
+        if (!cold) {
+            const size_t warmup = preflight_ns ? std::max<size_t>(2, std::min<size_t>(
+                g_opts.warmup, 500000000ULL / preflight_ns)) : g_opts.warmup;
+            for (size_t i = 0; i < warmup; ++i) work.execute(*warm_evm);
+            warm_runs = 1 + warmup;
+        }
+        State state;
+        if (cold) work.seed(state);
+        Outcome timed;
+        uint64_t elapsed;
+        if (cold) {
+            const uint64_t start = now_ns();
+            Evm evm(state, fork);
+            work.configure(evm);
+            timed = work.execute(evm);
+            elapsed = now_ns() - start;
+        } else {
+            const uint64_t start = now_ns();
+            timed = work.execute(*warm_evm);
+            elapsed = now_ns() - start;
+        }
+        g_exit = bench_cli::write_trace(root, g_opts, elapsed, warm_runs, &timed);
+        return;
+    }
     if (!pre.ok) {
         emit_failure(name, hardfork, pre.gas_used, pre.output.size(), "preflight " + pre.reason);
         return;
     }
-    const Hash256 genesis_root = state_root(st);
+    const Hash256 genesis_root = state_root(work.st);
     if (state_root(warm_state) != genesis_root) {
         emit_failure(name, hardfork, pre.gas_used, pre.output.size(), "preflight rollback changed state root");
         return;
@@ -257,16 +154,16 @@ void run() {
     const auto sample = [&]() -> uint64_t {
         if (cold) {
             State cold_state;
-            seed(cold_state);
+            work.seed(cold_state);
             const uint64_t t0 = now_ns();
             Evm evm(cold_state, fork);
-            configure(evm);
-            const Outcome o = execute(evm);
+            work.configure(evm);
+            const Outcome o = work.execute(evm);
             const uint64_t dt = now_ns() - t0;
             return matches(o) ? dt : UINT64_MAX;
         }
         const uint64_t t0 = now_ns();
-        const Outcome o = execute(*warm_evm);
+        const Outcome o = work.execute(*warm_evm);
         const uint64_t dt = now_ns() - t0;
         return matches(o) ? dt : UINT64_MAX;
     };
@@ -356,6 +253,8 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--workload") g_opts.workload = next();
+        else if (a == "--trace") g_opts.trace = next();
+        else if (a == "--trace-profile") g_opts.profile = next();
         else if (a == "--engine") g_opts.engine = next();
         else if (a == "--mode") g_opts.mode = next();
         else if (a == "--warmup") g_opts.warmup = std::strtoull(next(), nullptr, 10);
@@ -368,9 +267,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (g_opts.workload.empty() || g_opts.max_samples == 0 || g_opts.min_samples == 0 || g_opts.min_samples > g_opts.max_samples) {
+    if ((!g_opts.trace.empty() && !g_opts.profile.empty()) || g_opts.workload.empty() || g_opts.max_samples == 0 || g_opts.min_samples == 0 || g_opts.min_samples > g_opts.max_samples) {
         std::fprintf(stderr, "usage: guillotine-cpp-bench --workload <path.json> --engine guillotine-cpp "
-                             "--mode cold|warm [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N]\n");
+                             "--mode cold|warm [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N] [--trace path|- | --trace-profile path|-]\n");
         return 2;
     }
 

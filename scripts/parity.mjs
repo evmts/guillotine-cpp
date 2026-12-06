@@ -51,6 +51,7 @@ if (new Set(manifest.workloads.map(w => w.name)).size !== manifest.workloads.len
   throw new Error('duplicate workload in manifest');
 const rows = [];
 let mismatches = 0;
+let failedRounds = 0;
 for (const w of manifest.workloads) {
   if (filter && !w.name.includes(filter)) continue;
   const file = path.join(dir, w.file);
@@ -67,6 +68,7 @@ for (const w of manifest.workloads) {
       }
       const cpp = cppRuns[r], zig = zigRuns[r];
       if (!valid(cpp, w, mode, cppEngine) || !valid(zig, w, mode, zigEngine) || !agrees(cpp, zig) || !agrees(cpp, cppRuns[0])) {
+        ++failedRounds;
         ok = false;
         console.error(`DIFF ${w.name} ${mode} round ${r + 1}: C++ ${cpp.reason ?? cpp.gas_used}, Zig ${zig.reason ?? zig.gas_used}`);
       }
@@ -100,6 +102,8 @@ for (const mode of modes) {
   const wins = rs.filter((r) => r.cpp_median_ns < r.zig_median_ns).length;
   console.log(`GEOMEAN ${mode}: guillotine-cpp is ${g.toFixed(3)}x the speed of Zig guillotine over ${rs.length} workloads (faster on ${wins})`);
 }
+const totalRounds = rows.length * rounds;
+console.log(`PAIRED ROUNDS: passed=${totalRounds - failedRounds} failed=${failedRounds} total=${totalRounds}`);
 console.log(`PARITY SUMMARY: checked=${rows.length} mismatches=${mismatches}`);
 if (outPath) fs.writeFileSync(outPath, JSON.stringify({ rows }, null, 1));
 
