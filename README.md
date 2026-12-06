@@ -7,8 +7,10 @@ with tail-call dispatch, covering every hardfork from Frontier through Osaka.
 | --- | --- | --- |
 | Ethereum Execution Spec Tests `tests@v21.0.3`, state tests, Frontier..Osaka | **66,652 / 66,652 pass** in each of four tier configurations | `guillotine-cpp-eest` |
 | Parity with Zig Guillotine (`guillotine-compare`) on 45 workloads, warm and cold | **90 / 90 exact** on success, gas used, and output bytes | `scripts/parity.mjs` |
-| Unit tests | **38 cases, 647,219 checks, 0 failures** | `guillotine_cpp_tests` |
-| Speed against Zig Guillotine, same machine, same job | see [BENCHMARKS.md](BENCHMARKS.md) | `guillotine-cpp-bench` |
+| Unit tests | **39 cases, 647,291 checks, 0 failures** | `guillotine_cpp_tests` |
+| Speed against Zig Guillotine, same machine, same job | **1.352× warm, 1.315× cold** over 45 workloads | `guillotine-cpp-bench` |
+
+With the corrected harness, `onchain_lm_v2` went from 191.51 ms to 137.76 ms warm and 182.55 ms to 128.68 ms cold. All 90 workload/mode pairs have before-and-after measurements. [Benchmark tables](BENCHMARKS.md) · [Performance audit](PERF_REVIEW.md)
 
 All builds, tests, and measurements run inside Cloudflare Containers through
 `scripts/cf_run.sh`. Nothing is compiled on a developer machine.
@@ -42,10 +44,10 @@ Tier 0 executes raw bytecode with no preprocessing. Each handler charges static 
 stack bounds for its own opcode.
 
 Jump targets are validated lazily. A `0x5b` byte is PUSH data only if one of the 32 bytes before
-it is a `PUSHn` opcode byte long enough to reach it. One 32-byte SIMD compare proves most
+it begins a `PUSHn` instruction long enough to reach it. One 32-byte SIMD compare proves most
 targets valid without scanning the code. When the compare is inconclusive, the interpreter
 walks back to the nearest proven instruction boundary and decodes forward from there.
-One-shot contracts never pay for a full JUMPDEST scan.
+A contract that executes no taken jumps pays no scanning cost.
 
 ### Tier 1: fused dispatch schedule
 
@@ -65,10 +67,10 @@ Superinstructions emitted by the analyzer:
 
 | Group | Sequences |
 | --- | --- |
-| Constant arithmetic | `PUSH` + `ADD/SUB/MUL/DIV/AND/OR/XOR/SHL/SHR/LT/GT/EQ`, `PUSH; SWAP1; SUB`, `PUSH; SWAP1; DIV` (reciprocal computed at analysis time), `PUSH20 0xff..ff; AND` (address mask), wide `PUSH; AND` |
-| Control flow | `PUSH; JUMP`, `PUSH; JUMPI`, `ISZERO; PUSH; JUMPI`, `LT/GT/EQ; [ISZERO;] PUSH; JUMPI`, `DUP1; PUSH; LT/GT/EQ; PUSH; JUMPI` (selector dispatch) |
-| Stack | `PUSH; PUSH`, `DUP1; PUSH`, `SWAP1; SUB`, `SWAP1; POP`, `SWAP2; POP`, `POP` x 2..4, `DUP2/DUP3; ADD`, `DUP2; LT` |
-| Memory | `PUSH; MSTORE`, `PUSH; MLOAD`, `DUP2; MSTORE` |
+| Constant arithmetic | `PUSH` + `ADD/SUB/MUL/DIV/AND/OR/XOR/SHL/SHR/SAR/LT/GT/EQ`, `PUSH; SWAP1; SUB`, `PUSH; SWAP1; DIV` (reciprocal computed at analysis time), `PUSH20 0xff..ff; AND` (address mask), wide `PUSH; AND` |
+| Control flow | `PUSH; JUMP`, `PUSH; JUMPI`, `ISZERO; PUSH; JUMPI`, `LT/GT/EQ; [ISZERO;] PUSH; JUMPI`, `DUP1; PUSH; LT/GT/EQ; PUSH; JUMPI` (selector dispatch), two stack duplicates followed by `LT/EQ; PUSH; JUMPI` |
+| Stack | `PUSH; PUSH`, `DUP1; PUSH`, `SWAP1; SUB`, `SWAP1; POP`, `SWAP2; POP`, `POP` x 2..4, `DUP2/DUP3; ADD`, `DUP2; LT`, `DUP1; SWAP2; MUL`, `MUL; ADD` |
+| Memory | `PUSH; MSTORE`, `PUSH; MLOAD`, `DUP2; MSTORE`, `DUPn; ADD; MLOAD`, `MLOAD; PUSH; SAR` for shifts from 192 through 255 |
 
 The fusion list comes from executed-opcode n-gram counts over the 45 benchmark workloads
 (`scripts/opstats.mjs`, a `GUILLOTINE_OPSTATS` build).
@@ -97,7 +99,7 @@ for the whole chain. Opcode semantics are written once as templates and instanti
 | mul | 64-bit fast path; otherwise six full and four low partial products |
 | div, mod | 64-bit fast path; single-limb divisors by reciprocal (Moller-Granlund); Knuth Algorithm D with reciprocal digit estimates |
 | addmod, mulmod | exact 257-bit sum and 512-bit product reduced with the same division core |
-| shl, shr, sar | bit shift across limbs, then two masked limb moves; no branch or memory access on the shift amount |
+| shl, shr, sar | subword left shifts have a narrow fast path. General shifts move bits across limbs and apply two masked limb moves |
 | sdiv, smod, signextend | conditional negation by mask; no data-dependent branch on the sign |
 
 ### State
@@ -107,7 +109,7 @@ for the whole chain. Opcode semantics are written once as templates and instanti
 | SlotStore | per-account open-addressing table over a dense slot vector; one multiply per lookup |
 | UndoLog | append-only journal; checkpoint is an index, revert pops entries |
 | Access tracking | warmth, transaction-original values, transient storage, and created/destructed marks carry a transaction epoch; starting a transaction bumps one counter |
-| Pools | thread-local slab of per-depth stacks and frame memories; reusable analyzer scratch buffer |
+| Pools | per-depth stacks and frame memories are reused within each EVM and released on destruction |
 
 ### Consensus coverage
 
@@ -165,8 +167,8 @@ guillotine-cpp-eest --dir <fixtures> [--filter <substr>] [--fork <name>] [--thre
 ```
 
 Runs state-test fixtures in parallel. For each case it checks the post-state root, the logs
-hash, and whether the transaction was expected to be rejected (including signature recovery
-from `txbytes`). `--dump` prints an account-level diff against the expected post-state. The
+hash, and the named transaction exception or success. The runner
+recovers the sender from signed `txbytes` when present. `--dump` prints an account-level diff against the expected post-state. The
 last line is `EEST SUMMARY: passed=X failed=Y total=Z`.
 
 ### `guillotine-cpp-bench`
@@ -186,8 +188,8 @@ Every sample is compared with the first run for success, gas used, and output by
 
 | Mode | Each sample measures |
 | --- | --- |
-| `warm` | one transaction on a long-lived EVM whose code is already analyzed, from the same pre-state snapshot |
-| `cold` | constructing a fresh EVM and running one transaction with every code cache dropped (Tier 0 first, adaptive promotion) |
+| `warm` | one transaction and rollback on a long-lived EVM using normal adaptive promotion |
+| `cold` | constructing a fresh EVM on a pristine copy of genesis, executing one transaction and rolling it back. Genesis setup and teardown are outside the timer |
 
 Engines: `guillotine-cpp` (default), `guillotine-cpp-nofusion` (Tier 1 without
 superinstructions), `guillotine-cpp-tier0` (Tier 0 only).
@@ -209,8 +211,8 @@ scripts/          Cloudflare runner, CI steps, parity and profiling tools
 ## Limits
 
 - Clang 19 or newer is required (`preserve_none`). Development and verification ran on x86-64 with clang 20.
-- Precompile speed is the speed of the linked libraries; see the precompile rows in
-  [BENCHMARKS.md](BENCHMARKS.md).
+- Embedders supply chain history through `BlockContext::block_hash`. The default implements the EEST synthetic block-hash convention.
+- Crypto timings include validation, format conversion and the linked backend call. See [BENCHMARKS.md](BENCHMARKS.md).
 - Memory offsets above 2^32 are treated as out of gas: their expansion costs more gas than a
   transaction can carry.
 

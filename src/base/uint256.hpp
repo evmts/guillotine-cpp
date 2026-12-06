@@ -193,7 +193,12 @@ static_assert(sizeof(uint256) == 32);
 
 [[gnu::always_inline]] inline uint256 shl(const uint256& shift, const uint256& a) noexcept {
     if (!shift.fits_u64() || shift.w[0] >= 256) [[unlikely]] return {};
-    return shl_small(a, static_cast<unsigned>(shift.w[0]));
+    const unsigned s = static_cast<unsigned>(shift.w[0]);
+    if (s < 64 && a.fits_u64()) {
+        const u128 v = static_cast<u128>(a.w[0]) << s;
+        return {static_cast<uint64_t>(v), static_cast<uint64_t>(v >> 64), 0, 0};
+    }
+    return shl_small(a, s);
 }
 [[gnu::always_inline]] inline uint256 shr(const uint256& shift, const uint256& a) noexcept {
     if (!shift.fits_u64() || shift.w[0] >= 256) [[unlikely]] return {};

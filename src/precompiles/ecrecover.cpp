@@ -25,8 +25,13 @@ inline bool in_scalar_range(const uint8_t x[32]) noexcept {
 } // namespace
 
 void run_ecrecover(Bytes in, Out& out) noexcept {
-    uint8_t buf[128] = {};
-    if (!in.empty()) std::memcpy(buf, in.data(), in.size() < 128 ? in.size() : 128);
+    uint8_t padded[128];
+    const uint8_t* buf = in.data();
+    if (in.size() < sizeof padded) {
+        if (!in.empty()) std::memcpy(padded, buf, in.size());
+        std::memset(padded + in.size(), 0, sizeof padded - in.size());
+        buf = padded;
+    }
     const uint8_t* hash = buf;
     const uint8_t* v = buf + 32;
     const uint8_t* rs = buf + 64;

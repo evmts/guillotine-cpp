@@ -36,6 +36,7 @@ struct Code {
     // Calls that entered this code; drives Tier 0 -> Tier 1 promotion.
     uint32_t calls = 0;
     Program* program = nullptr;
+    bool program_fusion = true;
     Fork program_fork = Fork::Frontier;
 
     bool hash_valid = false;
@@ -108,11 +109,8 @@ struct Code {
         }
         uint32_t start = jd_scanned;
         for (uint32_t p = target; p-- > jd_scanned;) {
-            if (bit(p)) {
-                start = p;
-                break;
-            }
-            if (bytes[p] == 0x5b && unreachable_by_push(p)) {
+            if (bytes[p] != 0x5b) continue;
+            if (bit(p) || unreachable_by_push(p)) {
                 set_bit(p);
                 start = p;
                 break;

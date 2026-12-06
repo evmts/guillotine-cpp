@@ -60,7 +60,9 @@ if [[ "$USE_BUILD_CACHE" == "1" ]]; then
   (curl -fsS "$BUILD_URL" 2>/dev/null | zstd -dcq | tar -xf - -C /work || true) &
   P6=$!
 fi
-wait $P1 ${P2:+$P2} ${P3:+$P3} ${P4:+$P4} ${P5:+$P5} ${P6:+$P6}
+for pid in "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"; do
+  if [[ -n "$pid" ]]; then wait "$pid"; fi
+done
 export EVM_DEPS=/opt/evm-deps
 export EEST_DIR=/tmp/eest/fixtures/state_tests
 export CC=clang-20

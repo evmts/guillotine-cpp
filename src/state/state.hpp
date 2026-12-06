@@ -14,6 +14,7 @@
 #include "base/fork.hpp"
 #include "base/types.hpp"
 #include "state/code.hpp"
+#include "precompiles/precompiles.hpp"
 
 namespace guillotine {
 
@@ -147,11 +148,6 @@ public:
     int64_t refund = 0;
     std::vector<LogEntry> logs;
     Bytes log_data;
-    // Records of the precompile addresses active at `fork`, warmed at the start of every
-    // transaction (EIP-2929). Filled once by the first Evm bound to this state.
-    std::vector<Account*> precompile_accounts;
-    bool precompile_accounts_ready = false;
-
     // ------------------------------------------------------------ accounts
 
     [[gnu::always_inline]] Account* find(const Address& a) const noexcept {
@@ -206,11 +202,11 @@ public:
 
     // ------------------------------------------------------------ EIP-2929 access tracking
 
-    [[gnu::always_inline]] bool is_warm(const Account& a) const noexcept { return a.warm_epoch == epoch; }
+    [[gnu::always_inline]] bool is_warm(const Account& a) const noexcept { return a.warm_epoch == epoch || (fork >= Fork::Berlin && precompiles::is_precompile(fork, a.addr.b)); }
 
     // Marks the account accessed. Returns true when it was cold.
     [[gnu::always_inline]] bool warm_account(Account& a) {
-        if (a.warm_epoch == epoch) [[likely]] return false;
+        if (is_warm(a)) [[likely]] return false;
         a.warm_epoch = epoch;
         journal_.push({Kind::WarmAccount, 0, &a, {}});
         return true;

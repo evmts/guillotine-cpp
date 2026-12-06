@@ -23,6 +23,7 @@
 #include "base/types.hpp"
 #include "evm/evm.hpp"
 #include "state/state.hpp"
+#include "trie/mpt.hpp"
 
 using namespace guillotine;
 
@@ -105,30 +106,16 @@ void emit_failure(std::string_view workload, std::string_view hardfork, uint64_t
     g_exit = 1;
 }
 
-// Drops every per-code execution cache so the next run starts cold in Tier 0.
-void reset_code_caches(State& st) {
-    for (Account& a : st.accounts()) {
-        Code* c = a.code.get();
-        if (c == nullptr) continue;
-        if (c->program != nullptr) {
-            destroy_program(c->program);
-            c->program = nullptr;
-        }
-        c->calls = 0;
-        c->jd_scanned = 0;
-        c->jd_bits.clear();
-    }
-}
-
 void run() {
     yyjson_read_err err;
-    yyjson_doc* doc = yyjson_read_file(g_opts.workload.c_str(), 0, nullptr, &err);
+    std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+        yyjson_read_file(g_opts.workload.c_str(), 0, nullptr, &err), yyjson_doc_free);
     if (doc == nullptr) {
         std::fprintf(stderr, "guillotine-cpp-bench: cannot read %s: %s\n", g_opts.workload.c_str(), err.msg);
         g_exit = 1;
         return;
     }
-    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* root = yyjson_doc_get_root(doc.get());
     const std::string_view name = str(yyjson_obj_get(root, "name"));
     const std::string_view hardfork = str(yyjson_obj_get(root, "hardfork"));
     Fork fork;
@@ -204,42 +191,55 @@ void run() {
         evm.block = block;
         evm.enable_fusion = !nofusion;
         evm.enable_tier1 = !tier0;
-        // Warm steady state measures pre-analyzed code: analyze on first execution. Cold
-        // runs start in Tier 0 and promote adaptively.
-        evm.eager_tier1 = !cold && !tier0;
     };
 
     struct Outcome {
         bool ok;
         uint64_t gas_used;
-        const uint8_t* output;
-        size_t output_size;
+        Bytes output;
         std::string reason;
     };
     // Executes the transaction once and rolls the state back to the pre-state snapshot.
-    const auto execute = [&](Evm& evm, Bytes* keep_output) -> Outcome {
-        const Checkpoint cp = st.checkpoint();
+    const auto execute = [&](Evm& evm) -> Outcome {
+        const Checkpoint cp = evm.state.checkpoint();
         const TxResult r = evm.transact(tx);
-        Outcome o{r.error == TxError::None && r.status == Status::Success, r.gas_used, r.output, r.output_size, {}};
+        Outcome o{r.error == TxError::None && r.status == Status::Success, r.gas_used, {}, {}};
         if (r.error != TxError::None) o.reason = std::string("invalid transaction: ") + tx_error_name(r.error);
         else if (r.status != Status::Success) o.reason = std::string("execution failed: ") + status_name(r.status);
-        if (keep_output != nullptr && o.ok) keep_output->assign(r.output, r.output + r.output_size);
-        st.revert(cp);
+        if (r.output_size != 0) o.output.assign(r.output, r.output + r.output_size);
+        evm.state.revert(cp);
         return o;
     };
 
-    auto warm_evm = std::make_unique<Evm>(st, fork);
+    // Preserve decoded genesis independently of any mutations made by preflight.
+    const auto seed = [&](State& dst) {
+        for (const Account& a : st.accounts()) {
+            if (!a.exists) continue;
+            const Code* code = a.code.get();
+            const ByteView bytes = code ? ByteView(code->bytes, code->size) : ByteView{};
+            Account& copy = dst.create_genesis_account(a.addr, a.nonce, a.balance, bytes);
+            copy.storage = a.storage;
+        }
+    };
+    State warm_state;
+    seed(warm_state);
+    auto warm_evm = std::make_unique<Evm>(warm_state, fork);
     configure(*warm_evm);
 
     // ---- preflight
-    Bytes ref_output;
     const uint64_t preflight_start = now_ns();
-    const Outcome pre = execute(*warm_evm, &ref_output);
+    const Outcome pre = execute(*warm_evm);
     const uint64_t preflight_ns = now_ns() - preflight_start;
     if (!pre.ok) {
-        emit_failure(name, hardfork, pre.gas_used, pre.output_size, "preflight " + pre.reason);
+        emit_failure(name, hardfork, pre.gas_used, pre.output.size(), "preflight " + pre.reason);
         return;
     }
+    const Hash256 genesis_root = state_root(st);
+    if (state_root(warm_state) != genesis_root) {
+        emit_failure(name, hardfork, pre.gas_used, pre.output.size(), "preflight rollback changed state root");
+        return;
+    }
+    const Bytes& ref_output = pre.output;
     const uint64_t ref_gas = pre.gas_used;
 
     if (const char* stats = std::getenv("GUILLOTINE_OPSTATS_OUT")) {
@@ -250,23 +250,23 @@ void run() {
     }
 
     const auto matches = [&](const Outcome& o) {
-        return o.ok && o.gas_used == ref_gas && o.output_size == ref_output.size() &&
-               (o.output_size == 0 || std::memcmp(o.output, ref_output.data(), o.output_size) == 0);
+        return o.ok && o.gas_used == ref_gas && o.output == ref_output;
     };
 
     // One sample: returns elapsed nanoseconds, or UINT64_MAX on a divergent result.
     const auto sample = [&]() -> uint64_t {
         if (cold) {
-            reset_code_caches(st);
+            State cold_state;
+            seed(cold_state);
             const uint64_t t0 = now_ns();
-            Evm evm(st, fork);
+            Evm evm(cold_state, fork);
             configure(evm);
-            const Outcome o = execute(evm, nullptr);
+            const Outcome o = execute(evm);
             const uint64_t dt = now_ns() - t0;
             return matches(o) ? dt : UINT64_MAX;
         }
         const uint64_t t0 = now_ns();
-        const Outcome o = execute(*warm_evm, nullptr);
+        const Outcome o = execute(*warm_evm);
         const uint64_t dt = now_ns() - t0;
         return matches(o) ? dt : UINT64_MAX;
     };
@@ -297,6 +297,10 @@ void run() {
         elapsed += dt;
     }
 
+    if (!cold && state_root(warm_state) != genesis_root) {
+        emit_failure(name, hardfork, ref_gas, ref_output.size(), "measurement rollback changed state root");
+        return;
+    }
     std::vector<uint64_t> sorted = samples;
     std::sort(sorted.begin(), sorted.end());
     const size_t n = sorted.size();
@@ -332,7 +336,6 @@ void run() {
     }
     line += "]}\n";
     std::fputs(line.c_str(), stdout);
-    yyjson_doc_free(doc);
 }
 
 void* run_thread(void*) {
@@ -365,7 +368,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (g_opts.workload.empty() || g_opts.max_samples == 0) {
+    if (g_opts.workload.empty() || g_opts.max_samples == 0 || g_opts.min_samples == 0 || g_opts.min_samples > g_opts.max_samples) {
         std::fprintf(stderr, "usage: guillotine-cpp-bench --workload <path.json> --engine guillotine-cpp "
                              "--mode cold|warm [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N]\n");
         return 2;
@@ -373,11 +376,10 @@ int main(int argc, char** argv) {
 
     // Deep call chains recurse natively: run on a large stack.
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 512ULL << 20);
+    if (pthread_attr_init(&attr) != 0 || pthread_attr_setstacksize(&attr, 512ULL << 20) != 0) return 1;
     pthread_t t;
-    pthread_create(&t, &attr, run_thread, nullptr);
-    pthread_join(t, nullptr);
+    if (pthread_create(&t, &attr, run_thread, nullptr) != 0) return 1;
+    if (pthread_join(t, nullptr) != 0) return 1;
     pthread_attr_destroy(&attr);
     return g_exit;
 }

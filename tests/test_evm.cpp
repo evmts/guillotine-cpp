@@ -277,6 +277,34 @@ TEST_CASE(evm_transaction_validation) {
     CHECK_EQ(st.get(addr(0xaa)).nonce, 6u);
 }
 
+TEST_CASE(evm_fused_memory_and_stack_operands) {
+    // The signed load reads the high limb, expands by 32 bytes and sign-extends.
+    for (const auto shift : {192, 193, 239, 240, 248, 255}) {
+        Bytes code = hex("60805f53365160");
+        code.push_back(static_cast<uint8_t>(shift));
+        const Bytes end = hex("1d5f5260205ff3");
+        code.insert(code.end(), end.begin(), end.end());
+        const auto out = run(Fork::Osaka, code);
+        CHECK(out.status == Status::Success);
+        CHECK(out_word(out) == sar(u256{static_cast<uint64_t>(shift)}, u256{0, 0, 0, 1ULL << 63}));
+    }
+    // Source indices are distinct. The DUPs and JUMPI leave all original operands live.
+    for (auto cmp : {0x10, 0x14}) {
+        for (auto first : {1, 2, 3}) {
+            Bytes code = hex("6002600060006000838210601057602a5b5f5260205ff3");
+            code[3] = static_cast<uint8_t>(first);
+            code[9] = 0x83; // after DUP4, DUP4 reads the second value from the bottom
+            code[10] = static_cast<uint8_t>(cmp);
+            const auto out = run(Fork::Osaka, code);
+            CHECK(out.status == Status::Success);
+            CHECK(out_word(out) == u256{(cmp == 0x10 ? first < 2 : first == 2) ? 0ULL : 42ULL});
+        }
+    }
+    CHECK(out_word(run(Fork::Osaka, hex("600360058091025f5260205ff3"))) == u256{15});
+    CHECK(out_word(run(Fork::Osaka, hex("60076003600502015f5260205ff3"))) == u256{22});
+    CHECK(out_word(run(Fork::Osaka, hex("602a602452600460208101515f5260205ff3"))) == u256{42});
+}
+
 TEST_CASE(evm_tiers_agree_on_random_programs) {
     // Weighted random bytecode: mostly valid stack-neutral-ish sequences with jumps into a
     // sprinkling of JUMPDESTs, executed under a small gas limit on several forks.

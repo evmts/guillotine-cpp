@@ -36,11 +36,11 @@ namespace {
 
 #ifdef GUILLOTINE_OPSTATS
 // Executed-opcode n-gram counters (Tier 0 only), used to choose superinstructions.
-uint32_t* g_trigrams = nullptr; // [a][b][c] -> count
-uint64_t g_opcount = 0;
-uint32_t g_prev = 0;            // the previous two opcodes
+thread_local std::unique_ptr<uint32_t[]> g_trigrams; // [a][b][c] -> count
+thread_local uint64_t g_opcount = 0;
+thread_local uint32_t g_prev = 0;            // the previous two opcodes
 inline void opstats_record(uint8_t opcode) {
-    if (g_trigrams == nullptr) g_trigrams = static_cast<uint32_t*>(std::calloc(1u << 24, sizeof(uint32_t)));
+    if (g_trigrams == nullptr) g_trigrams = std::make_unique<uint32_t[]>(1u << 24);
     g_prev = ((g_prev << 8) | opcode) & 0xffffff;
     ++g_trigrams[g_prev];
     ++g_opcount;
@@ -226,10 +226,11 @@ ALWAYS_INLINE uint64_t to_words(uint64_t n) noexcept { return (n + 31) / 32; }
 
 NOINLINE Program* ensure_program(Frame* f) {
     Code* c = f->code_obj;
-    if (c->program == nullptr || c->program_fork != f->fork) {
+    if (c->program == nullptr || c->program_fork != f->fork || c->program_fusion != f->evm->enable_fusion) {
         if (c->program != nullptr) destroy_program(c->program);
         c->program = analyze(c->bytes, c->size, f->fork, f->evm->enable_fusion);
         c->program_fork = f->fork;
+        c->program_fusion = f->evm->enable_fusion;
     }
     f->prog = c->program;
     f->t1_items = c->program->items;
@@ -1159,6 +1160,21 @@ PN void t1_dup_push_cmp_jumpi(ARGS) {
     DISPATCH1();
 }
 
+// Compare two existing stack entries without materializing the two DUP results.
+template <Cmp C, bool Valid>
+PN void t1_dup_pair_jumpi(ARGS) {
+    const unsigned depths = static_cast<unsigned>(ip[2].u);
+    const auto& a = sp[-static_cast<int>(depths >> 8)];
+    const auto& b = sp[-static_cast<int>(depths & 255)];
+    if (compare<C>(load_scalar(a), load_scalar(b))) {
+        if (!Valid) FAIL(Status::BadJump);
+        ip = ip[1].target;
+    } else {
+        ip += 3;
+    }
+    DISPATCH1();
+}
+
 // PUSH a; PUSH b (both fit 64 bits).
 PN void t1_push2(ARGS) {
     SPILL();
@@ -1290,6 +1306,71 @@ PN void t1_push_mload(ARGS) {
     DISPATCH1();
 }
 
+// DUPn; ADD; MLOAD. The base stays on the stack and the address lives in registers.
+PN void t1_dup_add_mload(ARGS) {
+    const u256 off = add(TOS, sp[-static_cast<int>(ip[1].u)]);
+    if (!off.fits_u64() || off.w[0] > kMemLimit) [[unlikely]] FAIL(Status::OutOfGas);
+    if (off.w[0] + 32 > f->mem_size) [[unlikely]] {
+        gas = grow_memory(f, gas, off.w[0] + 32);
+        if (gas < 0) [[unlikely]] FAIL(Status::OutOfGas);
+    }
+    SET(u256::from_be(f->mem + off.w[0]));
+    ip += 2;
+    DISPATCH1();
+}
+
+// MLOAD; PUSH shift; SAR for shifts in [192,255]. Only the high limb survives,
+// but memory expansion must still cover the entire 32-byte MLOAD.
+PN void t1_mload_signed_high(ARGS) {
+    if ((t1 | t2 | t3) != 0 || t0 > kMemLimit) [[unlikely]] FAIL(Status::OutOfGas);
+    if (t0 + 32 > f->mem_size) [[unlikely]] {
+        gas = grow_memory(f, gas, t0 + 32);
+        if (gas < 0) [[unlikely]] FAIL(Status::OutOfGas);
+    }
+    uint64_t high;
+    std::memcpy(&high, f->mem + t0, sizeof high);
+    const int64_t value = static_cast<int64_t>(__builtin_bswap64(high)) >> ip[1].u;
+    t0 = static_cast<uint64_t>(value);
+    t1 = t2 = t3 = static_cast<uint64_t>(value >> 63);
+    ip += 2;
+    DISPATCH1();
+}
+
+PN void t1_mul_add(ARGS) {
+    const u256 product = mul(TOS, sp[-1]);
+    sp -= 2;
+    SET(add(product, *sp));
+    ++ip;
+    DISPATCH1();
+}
+
+PN void t1_dup1_swap2_mul(ARGS) {
+    const u256 other = sp[-1];
+    sp[-1] = TOS;
+    SET(mul(TOS, other));
+    ++ip;
+    DISPATCH1();
+}
+
+PN void t1_sar_high(ARGS) {
+    const int64_t value = static_cast<int64_t>(t3) >> ip[1].u;
+    t0 = static_cast<uint64_t>(value);
+    t1 = t2 = t3 = static_cast<uint64_t>(value >> 63);
+    ip += 2;
+    DISPATCH1();
+}
+
+// Small immediate shifts, including array-index scaling, need no whole-limb moves.
+PN void t1_shl_subword(ARGS) {
+    const unsigned shift = static_cast<unsigned>(ip[1].u);
+    t3 = (t3 << shift) | (t2 >> (64 - shift));
+    t2 = (t2 << shift) | (t1 >> (64 - shift));
+    t1 = (t1 << shift) | (t0 >> (64 - shift));
+    t0 <<= shift;
+    ip += 2;
+    DISPATCH1();
+}
+
 // PUSH20 0xff..ff; AND: truncation to an address.
 PN void t1_and_mask160(ARGS) {
     t2 &= 0xffffffffULL;
@@ -1327,6 +1408,7 @@ PUSH_OP(t1_push_or, bit_or(a, b))
 PUSH_OP(t1_push_xor, bit_xor(a, b))
 PUSH_OP(t1_push_shl, shl(a, b))
 PUSH_OP(t1_push_shr, shr(a, b))
+PUSH_OP(t1_push_sar, sar(a, b))
 PUSH_OP(t1_push_lt, u256{static_cast<uint64_t>(lt(a, b))})
 PUSH_OP(t1_push_gt, u256{static_cast<uint64_t>(gt(a, b))})
 PUSH_OP(t1_push_eq, u256{static_cast<uint64_t>(a == b)})
@@ -1469,17 +1551,6 @@ struct Analyzer {
     const Tables& tbl;
     bool fusion;
 
-    // Scratch item buffer, reused across analyses on this thread. Sized for the worst case
-    // of three items per code byte, so emission never checks capacity.
-    struct Scratch {
-        Item* data = nullptr;
-        size_t cap = 0;
-        ~Scratch() { std::free(data); }
-    };
-    static Scratch& scratch() {
-        static thread_local Scratch s;
-        return s;
-    }
     Item* items = nullptr;
     uint32_t item_count = 0;
     uint32_t* jump_map = nullptr; // owned by the resulting Program
@@ -1503,14 +1574,9 @@ struct Analyzer {
 
     Analyzer(const uint8_t* c, uint32_t n, Fork fork, bool fuse)
         : code(c), size(n), info(op_table(fork)), tbl(tables()), fusion(fuse) {
-        Scratch& sc = scratch();
-        const size_t need = 3 * static_cast<size_t>(n) + 16;
-        if (sc.cap < need) {
-            std::free(sc.data);
-            sc.cap = need * 2;
-            sc.data = static_cast<Item*>(std::malloc(sizeof(Item) * sc.cap));
-        }
-        items = sc.data;
+        // At most one handler and a two-item block header per byte, plus the final STOP.
+        const size_t capacity = 3 * static_cast<size_t>(n) + 16;
+        items = static_cast<Item*>(std::malloc(sizeof(Item) * capacity));
         jump_map = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(n) + 1, sizeof(uint32_t)));
         fixups.reserve(64);
     }
@@ -1578,6 +1644,7 @@ struct Analyzer {
         case op::XOR: return t1_push_xor;
         case op::SHL: return t1_push_shl;
         case op::SHR: return t1_push_shr;
+        case op::SAR: return t1_push_sar;
         case op::LT: return t1_push_lt;
         case op::GT: return t1_push_gt;
         case op::EQ: return t1_push_eq;
@@ -1701,6 +1768,11 @@ struct Analyzer {
                 return len + 1;
             }
             if (Handler h = push_op_handler(next)) {
+                if (next == op::SHL && v.w[0] > 0 && v.w[0] < 64) h = t1_shl_subword;
+                if (next == op::SAR && v.w[0] >= 192 && v.w[0] < 256) {
+                    h = t1_sar_high;
+                    v.w[0] -= 192;
+                }
                 account(o);
                 account(next);
                 emit(h);
@@ -1723,6 +1795,66 @@ struct Analyzer {
                 }
             }
             return 0;
+        }
+
+        // DUPn; DUPm; LT/EQ; PUSH target; JUMPI. The second DUP sees a
+        // stack one element taller. Both source slots below the cached top are live.
+        if (o >= op::DUP2 && o <= op::DUP16 && at(pc + 1) >= op::DUP3 && at(pc + 1) <= op::DUP16) {
+            const uint8_t second = at(pc + 1), cmp = at(pc + 2);
+            if (cmp == op::LT || cmp == op::EQ) {
+                const uint32_t len = push_at(pc + 3, v);
+                if (len && at(pc + 3 + len) == op::JUMPI) {
+                    account(o);
+                    account(second);
+                    account(cmp);
+                    account(at(pc + 3));
+                    account(op::JUMPI);
+                    if (cmp == op::LT)
+                        emit_static_jump(t1_dup_pair_jumpi<Cmp::Lt, true>, t1_dup_pair_jumpi<Cmp::Lt, false>, v);
+                    else
+                        emit_static_jump(t1_dup_pair_jumpi<Cmp::Eq, true>, t1_dup_pair_jumpi<Cmp::Eq, false>, v);
+                    emit_u((second - op::DUP2) * 256 + (o - op::DUP1));
+                    ends_block = reopen = true;
+                    return 4 + len;
+                }
+            }
+        }
+        if (o >= op::DUP2 && o <= op::DUP16 && at(pc + 1) == op::ADD && at(pc + 2) == op::MLOAD) {
+            account(o);
+            account(op::ADD);
+            account(op::MLOAD);
+            emit(t1_dup_add_mload);
+            emit_u(o - op::DUP1);
+            ++fused;
+            return 3;
+        }
+        if (o == op::MLOAD) {
+            const uint32_t len = push_at(pc + 1, v);
+            if (len && at(pc + 1 + len) == op::SAR && defined(op::SAR) &&
+                v.fits_u64() && v.w[0] >= 192 && v.w[0] < 256) {
+                account(o);
+                account(at(pc + 1));
+                account(op::SAR);
+                emit(t1_mload_signed_high);
+                emit_u(v.w[0] - 192);
+                ++fused;
+                return len + 2;
+            }
+        }
+        if (o == op::MUL && at(pc + 1) == op::ADD) {
+            account(o);
+            account(op::ADD);
+            emit(t1_mul_add);
+            ++fused;
+            return 2;
+        }
+        if (o == op::DUP1 && at(pc + 1) == op::SWAP2 && at(pc + 2) == op::MUL) {
+            account(o);
+            account(op::SWAP2);
+            account(op::MUL);
+            emit(t1_dup1_swap2_mul);
+            ++fused;
+            return 3;
         }
 
         switch (o) {
@@ -1956,8 +2088,8 @@ struct Analyzer {
 
         auto* p = new Program;
         p->item_count = item_count;
-        p->items = static_cast<Item*>(std::malloc(sizeof(Item) * item_count));
-        std::memcpy(p->items, items, sizeof(Item) * item_count);
+        auto* compact = static_cast<Item*>(std::realloc(items, sizeof(Item) * item_count));
+        p->items = compact ? compact : items;
         p->code_size = size;
         p->jump_map = jump_map;
         p->fused = fused;

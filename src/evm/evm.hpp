@@ -105,6 +105,7 @@ enum class TxError : uint8_t {
     BlobFeeCapTooLow,
     SetCodeCreate,
     SetCodeEmpty,
+    InvalidSignature,
     ChainIdMismatch,
     GasPriceOverflow,
 };

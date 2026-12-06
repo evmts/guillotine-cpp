@@ -2,7 +2,7 @@
 //
 // For every (test, fork, post-case) it builds the pre-state, executes the transaction, and
 // checks the post-state Merkle-Patricia root, the logs hash, and whether the transaction
-// was expected to be rejected.
+// was rejected with an exception allowed by the fixture.
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -153,7 +153,7 @@ bool rlp_next(const uint8_t*& p, const uint8_t* end, RlpItem& out) {
         for (size_t i = 0; i < n; ++i) len = (len << 8) | p[1 + i];
         header = 1 + n;
     }
-    if (static_cast<size_t>(end - p) < header + len) return false;
+    if (len > static_cast<size_t>(end - p) - header) return false;
     out = {is_list, p + header, len, p, header + len};
     p += header + len;
     return true;
@@ -170,9 +170,9 @@ const u256 kSecpHalfN{0xDFE92F46681B20A0ULL, 0x5D576E7357A4501DULL, 0xFFFFFFFFFF
 
 // Checks the signature fields and chain id of a serialized transaction. `type` receives
 // the transaction type byte. False when the signature or chain id is invalid at `fork`.
-bool validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int& type) {
+TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int& type, Address& sender) {
     type = 0;
-    if (raw.empty()) return true;
+    if (raw.empty()) return TxError::None;
     const uint8_t* p = raw.data();
     const uint8_t* end = p + raw.size();
     if (*p < 0x80) {
@@ -180,13 +180,13 @@ bool validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int& ty
         ++p;
     }
     RlpItem list;
-    if (!rlp_next(p, end, list) || !list.is_list) return false;
+    if (!rlp_next(p, end, list) || !list.is_list || p != end) return TxError::InvalidSignature;
     std::vector<RlpItem> items;
     const uint8_t* q = list.data;
     const uint8_t* qend = list.data + list.len;
     while (q < qend) {
         RlpItem it;
-        if (!rlp_next(q, qend, it)) return false;
+        if (!rlp_next(q, qend, it)) return TxError::InvalidSignature;
         items.push_back(it);
     }
     size_t sig = 0;
@@ -196,13 +196,13 @@ bool validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int& ty
     case 2: sig = 9; break;
     case 3: sig = 11; break;
     case 4: sig = 10; break;
-    default: return true;
+    default: return TxError::TypeNotSupported;
     }
-    if (items.size() != sig + 3) return false;
+    if (items.size() != sig + 3) return TxError::InvalidSignature;
     u256 v, r, s;
-    if (!rlp_uint(items[sig], v) || !rlp_uint(items[sig + 1], r) || !rlp_uint(items[sig + 2], s)) return false;
-    if (r.is_zero() || s.is_zero() || !lt(r, kSecpN)) return false;
-    if (fork >= Fork::Homestead ? gt(s, kSecpHalfN) : !lt(s, kSecpN)) return false;
+    if (!rlp_uint(items[sig], v) || !rlp_uint(items[sig + 1], r) || !rlp_uint(items[sig + 2], s)) return TxError::InvalidSignature;
+    if (r.is_zero() || s.is_zero() || !lt(r, kSecpN)) return TxError::InvalidSignature;
+    if (fork >= Fork::Homestead ? gt(s, kSecpHalfN) : !lt(s, kSecpN)) return TxError::InvalidSignature;
 
     // The signed payload: the fields before the signature, plus (chain_id, 0, 0) under EIP-155.
     Bytes payload;
@@ -212,20 +212,20 @@ bool validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int& ty
         if (v == u256{27} || v == u256{28}) {
             parity = v.w[0] - 27;
         } else {
-            if (fork < Fork::SpuriousDragon) return false;
+            if (fork < Fork::SpuriousDragon) return TxError::InvalidSignature;
             // EIP-155: v = 35 + 2 * chain_id + parity
-            if (lt(v, u256{35})) return false;
+            if (lt(v, u256{35})) return TxError::InvalidSignature;
             const u256 rest = sub(v, u256{35});
-            if (!(shr_small(rest, 1) == chain_id)) return false;
+            if (!(shr_small(rest, 1) == chain_id)) return TxError::ChainIdMismatch;
             parity = rest.w[0] & 1;
             rlp::encode_uint(payload, chain_id);
             payload.push_back(0x80);
             payload.push_back(0x80);
         }
     } else {
-        if (!v.fits_u64() || v.w[0] > 1) return false;
+        if (!v.fits_u64() || v.w[0] > 1) return TxError::InvalidSignature;
         u256 cid;
-        if (!rlp_uint(items[0], cid) || !(cid == chain_id)) return false;
+        if (!rlp_uint(items[0], cid) || !(cid == chain_id)) return TxError::ChainIdMismatch;
         parity = v.w[0];
     }
     Bytes signing;
@@ -242,7 +242,9 @@ bool validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int& ty
     ecrecover.b[19] = 1;
     Bytes recovered;
     const auto pr = precompiles::execute(Fork::Frontier, ecrecover.b, ByteView(input, 128), 3000, recovered);
-    return pr.ok && recovered.size() == 32;
+    if (!pr.ok || recovered.size() != 32) return TxError::InvalidSignature;
+    std::memcpy(sender.b, recovered.data() + 12, sizeof sender.b);
+    return TxError::None;
 }
 
 // ------------------------------------------------------------------ one fixture file
@@ -331,13 +333,67 @@ std::string dump_diff(const State& st, yyjson_val* expected) {
     return out;
 }
 
+// EEST can list several admissible errors separated by '|'.
+bool exception_matches(std::string_view expected, TxError error, const Transaction& tx, const State& st) {
+    if (error == TxError::None) return expected.empty();
+    std::string_view code;
+    switch (error) {
+    case TxError::None: return false;
+    case TxError::InvalidSignature: code = "INVALID_SIGNATURE_VRS"; break;
+    case TxError::ChainIdMismatch: code = "INVALID_CHAINID"; break;
+    case TxError::IntrinsicGasTooLow: code = "INTRINSIC_GAS_TOO_LOW"; break;
+    case TxError::FloorGasTooLow: code = "INTRINSIC_GAS_BELOW_FLOOR_GAS_COST"; break;
+    case TxError::GasLimitExceedsCap: code = "GAS_LIMIT_EXCEEDS_MAXIMUM"; break;
+    case TxError::GasLimitExceedsBlock: code = "GAS_ALLOWANCE_EXCEEDED"; break;
+    case TxError::GasPriceOverflow: code = "GASLIMIT_PRICE_PRODUCT_OVERFLOW"; break;
+    case TxError::InsufficientFunds: code = "INSUFFICIENT_ACCOUNT_FUNDS"; break;
+    case TxError::FeeCapBelowBaseFee: code = "INSUFFICIENT_MAX_FEE_PER_GAS"; break;
+    case TxError::TipAboveFeeCap: code = "PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS"; break;
+    case TxError::SenderNotEoa: code = "SENDER_NOT_EOA"; break;
+    case TxError::NonceMax: code = "NONCE_IS_MAX"; break;
+    case TxError::NonceMismatch: {
+        const Account* sender = st.find(tx.sender);
+        code = tx.nonce < (sender ? sender->nonce : 0) ? "NONCE_MISMATCH_TOO_LOW" : "NONCE_MISMATCH_TOO_HIGH";
+        break;
+    }
+    case TxError::InitcodeTooLarge: code = "INITCODE_SIZE_EXCEEDED"; break;
+    case TxError::BlobCreate: code = "TYPE_3_TX_CONTRACT_CREATION"; break;
+    case TxError::BlobEmpty: code = "TYPE_3_TX_ZERO_BLOBS"; break;
+    case TxError::BlobTooMany: code = tx.blob_hashes.size() > tx.max_blobs_per_block
+        ? "TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED" : "TYPE_3_TX_BLOB_COUNT_EXCEEDED"; break;
+    case TxError::BlobBadVersion: code = "TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH"; break;
+    case TxError::BlobFeeCapTooLow: code = "INSUFFICIENT_MAX_FEE_PER_BLOB_GAS"; break;
+    case TxError::SetCodeCreate: code = "TYPE_4_TX_CONTRACT_CREATION"; break;
+    case TxError::SetCodeEmpty: code = "TYPE_4_EMPTY_AUTHORIZATION_LIST"; break;
+    case TxError::TypeNotSupported: {
+        constexpr std::string_view types[] = {"", "TYPE_1_TX_PRE_FORK", "TYPE_2_TX_PRE_FORK",
+                                              "TYPE_3_TX_PRE_FORK", "TYPE_4_TX_PRE_FORK"};
+        code = types[static_cast<unsigned>(tx.type)];
+        break;
+    }
+    }
+    while (!expected.empty()) {
+        const size_t sep = expected.find('|');
+        auto token = expected.substr(0, sep);
+        constexpr std::string_view prefix = "TransactionException.";
+        if (token.starts_with(prefix) && token.substr(prefix.size()) == code) return true;
+        if (sep == std::string_view::npos) break;
+        expected.remove_prefix(sep + 1);
+    }
+    return false;
+}
+
 void run_test(const std::string& path, std::string_view name, yyjson_val* test) {
     yyjson_val* env = yyjson_obj_get(test, "env");
     yyjson_val* pre = yyjson_obj_get(test, "pre");
     yyjson_val* txj = yyjson_obj_get(test, "transaction");
     yyjson_val* post = yyjson_obj_get(test, "post");
     yyjson_val* config = yyjson_obj_get(test, "config");
-    if (env == nullptr || pre == nullptr || txj == nullptr || post == nullptr) return;
+    if (!yyjson_is_obj(env) || !yyjson_is_obj(pre) || !yyjson_is_obj(txj) || !yyjson_obj_size(post)) {
+        ++g_failed;
+        report_failure("FAIL " + path + ": missing state-test sections\n");
+        return;
+    }
 
     yyjson_obj_iter fork_it;
     yyjson_obj_iter_init(post, &fork_it);
@@ -345,12 +401,21 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
     while ((fork_key = yyjson_obj_iter_next(&fork_it)) != nullptr) {
         const std::string_view fork_str = str(fork_key);
         const auto fork_opt = parse_fork(fork_str);
-        if (!fork_opt) continue; // forks beyond Osaka are out of scope
+        if (fork_str == "Amsterdam") continue; // v21.0.3 also includes post-Osaka vectors.
+        if (!fork_opt) {
+            ++g_failed;
+            report_failure("FAIL " + path + ": unknown fork " + std::string(fork_str) + "\n");
+            continue;
+        }
         if (!g_opts.fork_filter.empty() && fork_str != g_opts.fork_filter) continue;
         const Fork fork = *fork_opt;
         yyjson_val* cases = yyjson_obj_iter_get_val(fork_key);
 
         const size_t case_count = yyjson_arr_size(cases);
+        if (case_count == 0) {
+            ++g_failed;
+            report_failure("FAIL " + path + ": empty post cases\n");
+        }
         for (size_t ci = 0; ci < case_count; ++ci) {
             yyjson_val* c = yyjson_arr_get(cases, ci);
             yyjson_val* indexes = yyjson_obj_get(c, "indexes");
@@ -413,7 +478,6 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
 
             // ---- transaction
             Transaction tx;
-            bool well_formed = true;
             tx.sender = address(yyjson_obj_get(txj, "sender"));
             const std::string_view to = str(yyjson_obj_get(txj, "to"));
             if (!to.empty() && to != "0x") tx.to = address(yyjson_obj_get(txj, "to"));
@@ -475,20 +539,20 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
 
             int raw_type = 0;
             const Bytes raw = bytes(yyjson_obj_get(c, "txbytes"));
-            if (!validate_txbytes(raw, fork, evm.block.chain_id, raw_type)) well_formed = false;
+            const TxError decoding = validate_txbytes(raw, fork, evm.block.chain_id, raw_type, tx.sender);
             if (!raw.empty() && raw_type >= 0 && raw_type <= 4) tx.type = static_cast<TxType>(raw_type);
 
             // ---- execute and compare
             TxResult r;
-            if (well_formed) r = evm.transact(tx);
-            else r.error = TxError::ChainIdMismatch;
+            if (decoding == TxError::None) r = evm.transact(tx);
+            else r.error = decoding;
 
             const Hash256 root = state_root(st);
             const Hash256 lhash = logs_hash(st);
             const Hash256 want_root = hash(yyjson_obj_get(c, "hash"));
             const Hash256 want_logs = hash(yyjson_obj_get(c, "logs"));
-            const bool expect_invalid = yyjson_obj_get(c, "expectException") != nullptr;
-            const bool ok = root == want_root && lhash == want_logs && expect_invalid == (r.error != TxError::None);
+            const auto expected = str(yyjson_obj_get(c, "expectException"));
+            const bool ok = root == want_root && lhash == want_logs && exception_matches(expected, r.error, tx, st);
             if (ok) {
                 g_passed.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -522,6 +586,10 @@ void run_file(const std::string& path) {
         return;
     }
     yyjson_val* root = yyjson_doc_get_root(doc);
+    if (yyjson_obj_size(root) == 0) {
+        ++g_failed;
+        report_failure("FAIL " + path + ": empty or invalid fixture root\n");
+    }
     yyjson_obj_iter it;
     yyjson_obj_iter_init(root, &it);
     yyjson_val* key;
@@ -583,15 +651,27 @@ int main(int argc, char** argv) {
             if (it->is_regular_file() && it->path().extension() == ".json") g_files.push_back(it->path().string());
         }
     }
+    if (ec) {
+        std::fprintf(stderr, "cannot enumerate fixtures: %s\n", ec.message().c_str());
+        return 1;
+    }
     std::sort(g_files.begin(), g_files.end());
 
     // Deep call chains recurse natively: give the workers large stacks.
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 512ULL << 20);
+    if (pthread_attr_init(&attr) != 0 || pthread_attr_setstacksize(&attr, 512ULL << 20) != 0) return 1;
     std::vector<pthread_t> threads(static_cast<size_t>(g_opts.threads));
-    for (auto& t : threads) pthread_create(&t, &attr, worker, nullptr);
-    for (auto& t : threads) pthread_join(t, nullptr);
+    size_t started = 0;
+    for (auto& t : threads) {
+        if (pthread_create(&t, &attr, worker, nullptr) != 0) break;
+        ++started;
+    }
+    for (size_t i = 0; i < started; ++i)
+        if (pthread_join(threads[i], nullptr) != 0) std::abort();
+    if (started != threads.size()) {
+        std::fprintf(stderr, "could only start %zu of %zu EEST workers\n", started, threads.size());
+        return 1;
+    }
     pthread_attr_destroy(&attr);
 
     const uint64_t passed = g_passed.load(), failed = g_failed.load();
