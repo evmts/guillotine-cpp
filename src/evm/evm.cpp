@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 #include "evm/analysis.hpp"
 #include "precompiles/precompiles.hpp"
@@ -53,6 +54,8 @@ const char* tx_error_name(TxError e) noexcept {
     case TxError::SetCodeEmpty: return "set-code transaction without authorizations";
     case TxError::InvalidSignature: return "invalid signature";
     case TxError::ChainIdMismatch: return "chain id mismatch";
+    case TxError::InvalidFields: return "fields incompatible with transaction type";
+    case TxError::AuthorizationOverflow: return "authorization field exceeds encoding width";
     case TxError::GasPriceOverflow: return "gas limit times price overflows";
     }
     return "unknown";
@@ -61,6 +64,41 @@ const char* tx_error_name(TxError e) noexcept {
 // ------------------------------------------------------------------ depth slots
 
 namespace {
+
+// A host exception is not an EVM halt. Roll back even upfront charges and
+// partially journaled changes, then let the embedding application handle it.
+struct ExecutionGuard {
+    State& state;
+    Checkpoint cp = state.checkpoint();
+    int exceptions = std::uncaught_exceptions();
+    ~ExecutionGuard() {
+        if (std::uncaught_exceptions() > exceptions) state.revert(cp);
+    }
+};
+
+bool can_pay(const State& state, const Message& msg) noexcept {
+    const auto* sender = state.find(msg.sender);
+    return sender && !lt(sender->balance, msg.value);
+}
+
+CallResult rejected(Status status, int64_t gas_left = 0) noexcept {
+    CallResult result;
+    result.status = status;
+    result.gas_left = gas_left;
+    return result;
+}
+
+struct TransactionContext {
+    Evm& evm;
+    Address origin = evm.origin;
+    u256 price = evm.gas_price;
+    const std::vector<Hash256>* hashes = evm.blob_hashes;
+    ~TransactionContext() {
+        evm.origin = origin;
+        evm.gas_price = price;
+        evm.blob_hashes = hashes;
+    }
+};
 
 // Reserve enough contiguous words for depth 0..1024, including each frame's
 // cached-top sentinel. Untouched pages need no initialization. Taking the spare
@@ -74,9 +112,7 @@ thread_local StackRegion spare_stack;
 StackRegion take_stack() {
     if (spare_stack) return std::move(spare_stack);
     constexpr size_t words = 1025ull * 1025;
-    StackRegion region(static_cast<u256*>(std::malloc(words * sizeof(u256))));
-    if (!region) throw std::bad_alloc();
-    return region;
+    return StackRegion(allocation::grow<u256>(nullptr, words));
 }
 
 } // namespace
@@ -95,9 +131,7 @@ DepthSlot& Evm::depth_slot(uint32_t depth) {
 
 // ------------------------------------------------------------------ construction
 
-Evm::Evm(State& st, Fork fk) : state(st), fork(fk) {
-    state.fork = fk;
-}
+Evm::Evm(State& st, Fork fk) : state(st), fork(fk) {}
 
 Evm::~Evm() = default;
 
@@ -176,7 +210,7 @@ CallResult Evm::run_code(const Message& msg, Account& acct, Code* code, bool) {
     f.depth = msg.depth;
     f.fork = fork;
     f.status = Status::Success;
-    f.is_static = msg.is_static;
+    f.is_static = msg.is_static || msg.kind == CallKind::StaticCall;
 
     run_frame(f);
     if (root_stack) spare_stack = std::move(root_stack);
@@ -191,8 +225,26 @@ CallResult Evm::run_code(const Message& msg, Account& acct, Code* code, bool) {
     return r;
 }
 
+Code* Evm::resolve_code(Account& target, uint64_t* access_cost) {
+    Code* code = target.code.get();
+    if (fork < Fork::Prague || !code || !code->is_delegation()) return code;
+    Account& delegate = state.get(code->delegation_target());
+    if (access_cost) *access_cost += state.warm_account(delegate, fork) ? 2600 : 100;
+    else state.prewarm_account(delegate);
+    return precompiles::is_precompile(fork, delegate.addr.b) ? nullptr : delegate.code.get();
+}
+
 CallResult Evm::call(const Message& msg) {
-    const Checkpoint cp = state.checkpoint();
+    if (msg.depth > 1024) return rejected(Status::DepthExceeded, msg.gas);
+    if (!msg.value.is_zero()) {
+        if (msg.kind == CallKind::StaticCall || (msg.is_static && msg.kind == CallKind::Call))
+            return rejected(Status::StaticViolation);
+        if ((msg.kind == CallKind::Call || msg.kind == CallKind::CallCode) &&
+            !can_pay(state, msg))
+            return rejected(Status::InsufficientBalance, msg.gas);
+    }
+    ExecutionGuard guard{state};
+    const Checkpoint& cp = guard.cp;
     Account& recipient = state.get(msg.recipient);
 
     if (msg.kind == CallKind::Call) {
@@ -227,12 +279,7 @@ CallResult Evm::call(const Message& msg) {
         return r;
     }
 
-    Code* code = msg.code;
-    if (!msg.code_resolved) {
-        code = state.get(msg.code_address).code.get();
-        if (fork >= Fork::Prague && code != nullptr && code->is_delegation())
-            code = state.get(code->delegation_target()).code.get();
-    }
+    Code* code = msg.code_resolved ? msg.code : resolve_code(state.get(msg.code_address));
     if (code == nullptr || code->size == 0) {
         CallResult r;
         r.gas_left = msg.gas;
@@ -245,6 +292,11 @@ CallResult Evm::call(const Message& msg) {
 }
 
 CallResult Evm::create(const Message& msg, uint64_t sender_nonce) {
+    if (msg.depth > 1024) return rejected(Status::DepthExceeded, msg.gas);
+    if (msg.is_static) return rejected(Status::StaticViolation);
+    if (!msg.value.is_zero() && !can_pay(state, msg))
+        return rejected(Status::InsufficientBalance, msg.gas);
+    ExecutionGuard guard{state};
     Address addr;
     if (msg.kind == CallKind::Create2) {
         addr = create2_address(msg.sender, msg.salt, keccak(ByteView(msg.input, msg.input_size)));
@@ -253,7 +305,7 @@ CallResult Evm::create(const Message& msg, uint64_t sender_nonce) {
     }
 
     Account& acct = state.get(addr);
-    if (fork >= Fork::Berlin) (void)state.warm_account(acct);
+    if (fork >= Fork::Berlin) (void)state.warm_account(acct, fork);
 
     CallResult r;
     r.created = addr;
@@ -387,7 +439,7 @@ int64_t Evm::apply_authorizations(const Transaction& tx) {
         std::memcpy(authority.b, recovered.data() + 12, 20);
 
         Account& a = state.get(authority);
-        (void)state.warm_account(a);
+        (void)state.warm_account(a, fork);
         if (a.has_code() && !a.code->is_delegation()) continue;
         if (a.nonce != auth.nonce.w[0]) continue;
         if (a.exists) refund += 12500; // PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST
@@ -414,9 +466,19 @@ TxResult Evm::transact(const Transaction& tx) {
     const bool is_create = !tx.to.has_value();
 
     // ---- validity
-    if ((tx.type == TxType::AccessList && fork < Fork::Berlin) || (tx.type == TxType::DynamicFee && fork < Fork::London) ||
+    if (tx.type > TxType::SetCode || (tx.type == TxType::AccessList && fork < Fork::Berlin) ||
+        (tx.type == TxType::DynamicFee && fork < Fork::London) ||
         (tx.type == TxType::Blob && fork < Fork::Cancun) || (tx.type == TxType::SetCode && fork < Fork::Prague))
         return invalid(TxError::TypeNotSupported);
+    if ((tx.type == TxType::Legacy && !tx.access_list.empty()) ||
+        (tx.type < TxType::DynamicFee && (!tx.max_fee.is_zero() || !tx.max_priority_fee.is_zero())) ||
+        (tx.type >= TxType::DynamicFee && !tx.gas_price.is_zero()) ||
+        (tx.type != TxType::Blob && (!tx.blob_hashes.empty() || !tx.max_fee_per_blob_gas.is_zero())) ||
+        (tx.type != TxType::SetCode && !tx.authorizations.empty()))
+        return invalid(TxError::InvalidFields);
+    for (const auto& auth : tx.authorizations)
+        if (!auth.nonce.fits_u64() || gt(auth.y_parity, u256{255}))
+            return invalid(TxError::AuthorizationOverflow);
     if (tx.chain_id.has_value() && !(*tx.chain_id == block.chain_id)) return invalid(TxError::ChainIdMismatch);
 
     const IntrinsicGas ig = intrinsic_gas(tx);
@@ -443,7 +505,7 @@ TxResult Evm::transact(const Transaction& tx) {
     if (tx.type == TxType::Blob) {
         if (is_create) return invalid(TxError::BlobCreate);
         if (tx.blob_hashes.empty()) return invalid(TxError::BlobEmpty);
-        if (tx.blob_hashes.size() > tx.max_blobs_per_block) return invalid(TxError::BlobTooMany);
+        if (tx.blob_hashes.size() > block.blob_limit(fork)) return invalid(TxError::BlobTooMany);
         if (fork >= Fork::Osaka && tx.blob_hashes.size() > 6) return invalid(TxError::BlobTooMany); // EIP-7594
         for (const auto& h : tx.blob_hashes)
             if (h.b[0] != 0x01) return invalid(TxError::BlobBadVersion);
@@ -454,10 +516,11 @@ TxResult Evm::transact(const Transaction& tx) {
         if (tx.authorizations.empty()) return invalid(TxError::SetCodeEmpty);
     }
 
-    Account& sender = state.get(tx.sender);
+    const Account* from = state.find(tx.sender);
     if (tx.nonce == UINT64_MAX) return invalid(TxError::NonceMax);
-    if (sender.nonce != tx.nonce) return invalid(TxError::NonceMismatch);
-    if (sender.has_code() && !sender.code->is_delegation()) return invalid(TxError::SenderNotEoa); // EIP-3607
+    if ((from ? from->nonce : 0) != tx.nonce) return invalid(TxError::NonceMismatch);
+    if (from && from->has_code() && (fork < Fork::Prague || !from->code->is_delegation()))
+        return invalid(TxError::SenderNotEoa); // EIP-3607, amended by EIP-7702
 
     // The sender must cover gas at the fee cap, the value, and blob gas at the blob fee cap.
     u256 max_cost;
@@ -468,9 +531,12 @@ TxResult Evm::transact(const Transaction& tx) {
         if (mul_overflow(u256{blob_gas}, tx.max_fee_per_blob_gas, blob_cost)) return invalid(TxError::InsufficientFunds);
         if (add_overflow(max_cost, blob_cost, max_cost)) return invalid(TxError::InsufficientFunds);
     }
-    if (lt(sender.balance, max_cost)) return invalid(TxError::InsufficientFunds);
+    if (lt(from ? from->balance : u256{}, max_cost)) return invalid(TxError::InsufficientFunds);
 
     // ---- execution
+    ExecutionGuard guard{state};
+    TransactionContext context{*this};
+    Account& sender = state.get(tx.sender);
     state.begin_transaction();
     origin = tx.sender;
     gas_price = effective_price;
@@ -478,6 +544,7 @@ TxResult Evm::transact(const Transaction& tx) {
 
     u256 upfront = mul(u256{tx.gas_limit}, effective_price);
     if (blob_gas != 0) upfront = add(upfront, mul(u256{blob_gas}, block.blob_base_fee));
+    state.touch(sender);
     state.sub_balance(sender, upfront);
     state.set_nonce(sender, tx.nonce + 1);
 
@@ -512,8 +579,6 @@ TxResult Evm::transact(const Transaction& tx) {
         msg.code_address = *tx.to;
         Account& target = state.get(*tx.to);
         if (fork >= Fork::Berlin) state.prewarm_account(target);
-        if (fork >= Fork::Prague && target.has_code() && target.code->is_delegation())
-            state.prewarm_account(state.get(target.code->delegation_target()));
         r = call(msg);
     }
 
@@ -528,7 +593,7 @@ TxResult Evm::transact(const Transaction& tx) {
     const u256 tip = fork >= Fork::London ? sub(effective_price, block.base_fee) : effective_price;
     state.add_balance(state.get(block.coinbase), mul(u256{gas_used}, tip));
 
-    state.finalize_transaction();
+    state.finalize_transaction(fork);
 
     res.status = r.status;
     res.gas_used = gas_used;

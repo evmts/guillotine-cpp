@@ -18,6 +18,7 @@
 #include "evm/trace.hpp"
 #endif
 
+#include "base/allocation.hpp"
 #include "base/fork.hpp"
 #include "base/types.hpp"
 
@@ -101,7 +102,8 @@ struct Code {
     Hash256 hash_value;
 
     Code(const uint8_t* data, size_t n) : size(static_cast<uint32_t>(n)) {
-        bytes = static_cast<uint8_t*>(std::malloc(n + kPadding));
+        if (n > UINT32_MAX || n > SIZE_MAX - kPadding) throw std::bad_array_new_length();
+        bytes = allocation::grow<uint8_t>(nullptr, n + kPadding);
         if (n != 0) std::memcpy(bytes, data, n);
         std::memset(bytes + n, 0, kPadding);
     }
@@ -117,7 +119,7 @@ struct Code {
         return hash_value;
     }
 
-    [[gnu::always_inline]] bool is_jumpdest(uint64_t target) noexcept {
+    [[gnu::always_inline]] bool is_jumpdest(uint64_t target) {
         if (target >= size || bytes[target] != 0x5b) [[unlikely]] return false;
         const auto pc = static_cast<uint32_t>(target);
         auto& cached = jump_memo[(pc ^ (pc >> 5)) & (jump_memo.size() - 1)];

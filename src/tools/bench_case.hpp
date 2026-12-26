@@ -3,35 +3,17 @@
 #include <yyjson.h>
 #include "evm/evm.hpp"
 #include "tools/bench_trace.hpp"
+#include "tools/input.hpp"
 
 namespace guillotine::bench {
 
-inline std::string_view str(yyjson_val* v) {
-    if (v == nullptr || !yyjson_is_str(v)) return {};
-    return {yyjson_get_str(v), yyjson_get_len(v)};
-}
-
-inline u256 word(yyjson_val* v) {
-    u256 out;
-    if (v == nullptr) return out;
-    if (yyjson_is_str(v)) {
-        parse_hex_u256(str(v), out);
-        return out;
-    }
-    return u256{yyjson_get_uint(v)};
-}
-
-inline Address address(yyjson_val* v) {
-    Address a;
-    parse_hex_address(str(v), a);
-    return a;
-}
-
-inline Bytes bytes(yyjson_val* v) {
-    Bytes b;
-    parse_hex(str(v), b);
-    return b;
-}
+using input::address;
+using input::array;
+using input::bytes;
+using input::invalid;
+using input::number;
+using input::str;
+using input::word;
 
 inline bool parse_fork(std::string_view s, Fork& out) {
     static const struct {
@@ -65,47 +47,57 @@ struct Workload {
     Workload(yyjson_val* root, const std::string& engine)
         : fusion(engine != "guillotine-cpp-nofusion"), tier1(engine != "guillotine-cpp-tier0") {
         // ---- state
-        yyjson_val* accounts = yyjson_obj_get(root, "accounts");
+        yyjson_val* accounts = array(yyjson_obj_get(root, "accounts"), "accounts");
         for (size_t i = 0, n = yyjson_arr_size(accounts); i < n; ++i) {
             yyjson_val* acc = yyjson_arr_get(accounts, i);
-            const Bytes code = bytes(yyjson_obj_get(acc, "code"));
-            Account& a = st.create_genesis_account(address(yyjson_obj_get(acc, "address")),
-                                                   word(yyjson_obj_get(acc, "nonce")).w[0],
-                                                   word(yyjson_obj_get(acc, "balance")), code);
+            Bytes code;
+            if (auto* v = yyjson_obj_get(acc, "code")) code = bytes(v, "account.code");
+            uint64_t nonce = 0;
+            u256 balance;
+            if (auto* v = yyjson_obj_get(acc, "nonce")) nonce = number(v, "account.nonce");
+            if (auto* v = yyjson_obj_get(acc, "balance")) balance = word(v, "account.balance");
+            Account& a = st.create_genesis_account(address(yyjson_obj_get(acc, "address"), "account.address"),
+                                                   nonce, balance, code);
             yyjson_val* storage = yyjson_obj_get(acc, "storage");
+            if (storage) array(storage, "account.storage");
             for (size_t k = 0, kn = yyjson_arr_size(storage); k < kn; ++k) {
                 yyjson_val* kv = yyjson_arr_get(storage, k);
-                st.set_genesis_storage(a, word(yyjson_arr_get(kv, 0)), word(yyjson_arr_get(kv, 1)));
+                if (yyjson_arr_size(kv) != 2) invalid("storage", "expected key and value");
+                st.set_genesis_storage(a, word(yyjson_arr_get(kv, 0), "storage key"),
+                                       word(yyjson_arr_get(kv, 1), "storage value"));
             }
         }
 
         // ---- block and transaction
         yyjson_val* blk = yyjson_obj_get(root, "block");
-        block.number = word(yyjson_obj_get(blk, "number")).w[0];
-        block.timestamp = word(yyjson_obj_get(blk, "timestamp")).w[0];
-        block.coinbase = address(yyjson_obj_get(blk, "coinbase"));
-        block.base_fee = word(yyjson_obj_get(blk, "basefee"));
-        block.prevrandao = word(yyjson_obj_get(blk, "prevrandao"));
-        block.gas_limit = word(yyjson_obj_get(blk, "gas_limit")).w[0];
-        block.chain_id = word(yyjson_obj_get(blk, "chain_id"));
+        if (auto* v = yyjson_obj_get(blk, "number")) block.number = number(v, "block.number");
+        if (auto* v = yyjson_obj_get(blk, "timestamp")) block.timestamp = number(v, "block.timestamp");
+        if (auto* v = yyjson_obj_get(blk, "coinbase")) block.coinbase = address(v, "block.coinbase");
+        if (auto* v = yyjson_obj_get(blk, "basefee")) block.base_fee = word(v, "block.basefee");
+        if (auto* v = yyjson_obj_get(blk, "prevrandao")) block.prevrandao = word(v, "block.prevrandao");
+        block.gas_limit = number(yyjson_obj_get(blk, "gas_limit"), "block.gas_limit");
+        const auto chain = yyjson_obj_get(blk, "chain_id");
+        block.chain_id = chain ? word(chain, "block.chain_id") : u256{};
         block.blob_base_fee = u256{1};
 
         yyjson_val* txj = yyjson_obj_get(root, "tx");
-        tx.sender = address(yyjson_obj_get(txj, "caller"));
-        const std::string_view to = str(yyjson_obj_get(txj, "to"));
-        if (!to.empty() && to != "0x") tx.to = address(yyjson_obj_get(txj, "to"));
-        tx.value = word(yyjson_obj_get(txj, "value"));
-        tx.data = bytes(yyjson_obj_get(txj, "input"));
-        tx.gas_limit = word(yyjson_obj_get(txj, "gas_limit")).w[0];
-        tx.gas_price = word(yyjson_obj_get(txj, "gas_price"));
+        tx.sender = address(yyjson_obj_get(txj, "caller"), "tx.caller");
+        auto* destination = yyjson_obj_get(txj, "to");
+        if (!yyjson_is_null(destination) && !strip_0x(str(destination, "tx.to")).empty())
+            tx.to = address(destination, "tx.to");
+        if (auto* v = yyjson_obj_get(txj, "value")) tx.value = word(v, "tx.value");
+        if (auto* v = yyjson_obj_get(txj, "input")) tx.data = bytes(v, "tx.input");
+        tx.gas_limit = number(yyjson_obj_get(txj, "gas_limit"), "tx.gas_limit");
+        if (auto* v = yyjson_obj_get(txj, "gas_price")) tx.gas_price = word(v, "tx.gas_price");
         tx.nonce = st.get(tx.sender).nonce;
         yyjson_val* access = yyjson_obj_get(txj, "access_list");
+        if (access) array(access, "access_list");
         for (size_t i = 0, n = yyjson_arr_size(access); i < n; ++i) {
             yyjson_val* e = yyjson_arr_get(access, i);
             AccessListEntry entry;
-            entry.address = address(yyjson_obj_get(e, "address"));
-            yyjson_val* keys = yyjson_obj_get(e, "storage_keys");
-            for (size_t k = 0, kn = yyjson_arr_size(keys); k < kn; ++k) entry.keys.push_back(word(yyjson_arr_get(keys, k)));
+            entry.address = address(yyjson_obj_get(e, "address"), "access_list.address");
+            yyjson_val* keys = array(yyjson_obj_get(e, "storage_keys"), "storage_keys");
+            for (size_t k = 0, kn = yyjson_arr_size(keys); k < kn; ++k) entry.keys.push_back(word(yyjson_arr_get(keys, k), "storage key"));
             tx.access_list.push_back(std::move(entry));
         }
         if (!tx.access_list.empty()) tx.type = TxType::AccessList;

@@ -111,3 +111,16 @@ TEST_CASE(region_frame_keeps_its_tier_policy_across_callback) {
     }
     CHECK(contract.code->tiers.program == nullptr);
 }
+
+TEST_CASE(analyzer_truncated_push) {
+    const uint8_t code[] = {0x61, 0xab, 0xcd};
+    for (bool fusion : {false, true}) {
+        for (unsigned size : {1u, 2u, 3u}) {
+            std::unique_ptr<Program> p(analyze(code, size, Fork::Berlin, fusion));
+            // Block handler, block info, PUSH handler, inline immediate.
+            CHECK(p->item_count >= 4);
+            if (p->item_count >= 4)
+                CHECK_EQ(p->entry[3].u, size == 1 ? 0u : size == 2 ? 0xab00u : 0xabcdu);
+        }
+    }
+}

@@ -32,6 +32,7 @@ namespace {
 
 using namespace guillotine::bench;
 using bench_cli::Options;
+using bench_cli::quote;
 using bench_cli::Outcome;
 
 Options g_opts;
@@ -43,13 +44,17 @@ uint64_t now_ns() {
             .count());
 }
 
+std::string result_prefix(std::string_view workload, std::string_view hardfork, bool ok) {
+    return std::string("{\"status\":") + quote(ok ? "ok" : "failed") +
+           ",\"engine\":" + quote(g_opts.engine) + ",\"mode\":" + quote(g_opts.mode) +
+           ",\"workload\":" + quote(workload) + ",\"hardfork\":" + quote(hardfork);
+}
+
 void emit_failure(std::string_view workload, std::string_view hardfork, uint64_t gas_used, size_t output_bytes,
                   const std::string& reason) {
-    std::printf("{\"status\":\"failed\",\"engine\":\"%s\",\"mode\":\"%s\",\"workload\":\"%.*s\",\"hardfork\":\"%.*s\","
-                "\"success\":false,\"gas_used\":%llu,\"output_bytes\":%zu,\"reason\":\"%s\"}\n",
-                g_opts.engine.c_str(), g_opts.mode.c_str(), static_cast<int>(workload.size()), workload.data(),
-                static_cast<int>(hardfork.size()), hardfork.data(), static_cast<unsigned long long>(gas_used),
-                output_bytes, reason.c_str());
+    const auto prefix = result_prefix(workload, hardfork, false);
+    std::printf("%s,\"success\":false,\"gas_used\":%llu,\"output_bytes\":%zu,\"reason\":%s}\n",
+                prefix.c_str(), static_cast<unsigned long long>(gas_used), output_bytes, quote(reason).c_str());
     g_exit = 1;
 }
 
@@ -63,8 +68,8 @@ void run() {
         return;
     }
     yyjson_val* root = yyjson_doc_get_root(doc.get());
-    const std::string_view name = str(yyjson_obj_get(root, "name"));
-    const std::string_view hardfork = str(yyjson_obj_get(root, "hardfork"));
+    const std::string_view name = str(yyjson_obj_get(root, "name"), "name");
+    const std::string_view hardfork = str(yyjson_obj_get(root, "hardfork"), "hardfork");
     Fork fork;
     if (!parse_fork(hardfork, fork)) {
         emit_failure(name, hardfork, 0, 0, "unsupported hardfork");
@@ -85,6 +90,18 @@ void run() {
         return;
     }
 
+    const char* stats = std::getenv("GUILLOTINE_OPSTATS_OUT");
+    if (stats) {
+#ifndef GUILLOTINE_OPSTATS
+        emit_failure(name, hardfork, 0, 0, "opcode statistics require a GUILLOTINE_OPSTATS build");
+        return;
+#else
+        if (!g_opts.trace.empty() || !g_opts.profile.empty() || !tier0) {
+            emit_failure(name, hardfork, 0, 0, "opcode statistics require a sampled Tier 0 run");
+            return;
+        }
+#endif
+    }
     if (!g_opts.trace.empty()) {
         g_exit = bench_cli::write_trace(root, g_opts, 0, 0, nullptr);
         return;
@@ -99,13 +116,13 @@ void run() {
     const uint64_t preflight_start = now_ns();
     const Outcome pre = work.execute(*warm_evm);
     const uint64_t preflight_ns = now_ns() - preflight_start;
+    const size_t warmup = preflight_ns ? std::min<size_t>(
+        g_opts.warmup, std::max<size_t>(2, 500000000ULL / preflight_ns)) : g_opts.warmup;
     if (!g_opts.profile.empty()) {
         // Match the ordinary sample lifecycle. In warm mode replay exactly the same
         // number of preparatory transactions on the separate observed machine.
         size_t warm_runs = 0;
         if (!cold) {
-            const size_t warmup = preflight_ns ? std::max<size_t>(2, std::min<size_t>(
-                g_opts.warmup, 500000000ULL / preflight_ns)) : g_opts.warmup;
             for (size_t i = 0; i < warmup; ++i) work.execute(*warm_evm);
             warm_runs = 1 + warmup;
         }
@@ -139,10 +156,13 @@ void run() {
     const Bytes& ref_output = pre.output;
     const uint64_t ref_gas = pre.gas_used;
 
-    if (const char* stats = std::getenv("GUILLOTINE_OPSTATS_OUT")) {
-        if (std::FILE* out = std::fopen(stats, "w")) {
-            opstats_dump(out);
-            std::fclose(out);
+    if (stats) {
+        std::FILE* out = std::fopen(stats, "w");
+        bool ok = out && opstats_dump(out) && !std::ferror(out);
+        if (out && std::fclose(out)) ok = false;
+        if (!ok) {
+            emit_failure(name, hardfork, ref_gas, ref_output.size(), "failed to write opcode statistics");
+            return;
         }
     }
 
@@ -169,8 +189,6 @@ void run() {
     };
 
     // ---- warmup, capped so slow workloads do not hang
-    size_t warmup = g_opts.warmup;
-    if (preflight_ns > 0) warmup = std::max<size_t>(2, std::min<size_t>(g_opts.warmup, 500000000ULL / preflight_ns));
     for (size_t i = 0; i < warmup; ++i) {
         if (sample() == UINT64_MAX) {
             emit_failure(name, hardfork, ref_gas, ref_output.size(), "warmup non-determinism");
@@ -209,15 +227,10 @@ void run() {
     const size_t p95_idx = std::min(n - 1, (n * 95 + 99) / 100 - 1);
     const double mgas = median > 0 ? static_cast<double>(ref_gas) * 1000.0 / median : 0.0;
 
-    std::string line;
-    line.reserve(512 + ref_output.size() * 2 + n * 12);
+    std::string line = result_prefix(name, hardfork, true);
+    line.reserve(line.size() + 512 + ref_output.size() * 2 + n * 12);
     char buf[512];
-    std::snprintf(buf, sizeof buf,
-                  "{\"status\":\"ok\",\"engine\":\"%s\",\"mode\":\"%s\",\"workload\":\"%.*s\",\"hardfork\":\"%.*s\","
-                  "\"success\":true,\"gas_used\":%llu,\"output_hex\":\"0x",
-                  g_opts.engine.c_str(), g_opts.mode.c_str(), static_cast<int>(name.size()), name.data(),
-                  static_cast<int>(hardfork.size()), hardfork.data(), static_cast<unsigned long long>(ref_gas));
-    line += buf;
+    line += ",\"success\":true,\"gas_used\":" + std::to_string(ref_gas) + ",\"output_hex\":\"0x";
     line += to_hex(ref_output.data(), ref_output.size());
     std::snprintf(buf, sizeof buf,
                   "\",\"median_ns\":%.2f,\"mean_ns\":%.2f,\"p95_ns\":%.2f,\"samples\":%zu,\"min_ns\":%.2f,"
@@ -236,7 +249,12 @@ void run() {
 }
 
 void* run_thread(void*) {
-    run();
+    try {
+        run();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "guillotine-cpp-bench: %s: %s\n", g_opts.workload.c_str(), e.what());
+        g_exit = 1;
+    }
     return nullptr;
 }
 

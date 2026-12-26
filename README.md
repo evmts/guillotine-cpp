@@ -143,6 +143,9 @@ prebuilt dependencies to `/opt/evm-deps`.
 # Build and unit-test
 ./scripts/cf_run.sh "cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build && ./build/guillotine_cpp_tests"
 
+# CLI, cache, opcode census and mocked upload checks
+./scripts/cf_run.sh "./scripts/ci.sh tools"
+
 # EEST state tests (66,652 cases)
 NEED_EEST=1 ./scripts/cf_run.sh "./scripts/ci.sh eest"
 
@@ -160,7 +163,16 @@ NEED_BENCH=1 ./scripts/cf_run.sh "./scripts/ci.sh parity"
 Unit tests: `uint256` checked differentially against GMP, Keccak, RLP, the Merkle-Patricia
 trie, every precompile against known vectors, opcode programs, transaction validation, and a
 fuzz test that runs 12,000 random programs through all four tier configurations and requires
-identical status, gas, output, and state root.
+identical halt class (success, revert, or exceptional halt), gas, output, and state root.
+A block guard can detect a different exceptional condition first in Tier 1.
+
+For embedding, set custom blob limits on `BlockContext::max_blobs_per_block`. The
+default is six for Cancun and nine from Prague, with Osaka's separate six-blob
+transaction cap. Pass the active fork to state warmth and finalization helpers.
+After a completed batch, `State::commit_all()` discards the undo history and
+compacts absent accounts and zero slots. Reacquire account references and slot
+indexes afterwards. Host allocation and KZG setup exceptions propagate out of
+the EVM and roll back journaled changes. Correct the host issue before retrying.
 
 ### `guillotine-cpp-eest`
 
@@ -171,7 +183,8 @@ guillotine-cpp-eest --dir <fixtures> [--filter <substr>] [--fork <name>] [--thre
 
 Runs state-test fixtures in parallel. For each case it checks the post-state root, the logs
 hash, and the named transaction exception or success. The runner
-recovers the sender from signed `txbytes` when present. `--dump` prints an account-level diff against the expected post-state. The
+checks canonical RLP and matches signed `txbytes` against the selected JSON fields
+and sender when present. `--dump` prints an account-level diff against the expected post-state. The
 last line is `EEST SUMMARY: passed=X failed=Y total=Z`.
 
 ### `guillotine-cpp-bench`

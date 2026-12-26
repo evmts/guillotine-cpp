@@ -52,7 +52,7 @@ bool read_g2(blst_p2_affine& q, const uint8_t* in, bool subgroup) noexcept {
     return !subgroup || blst_p2_affine_in_g2(&q);
 }
 
-void write_g1(Out& out, const blst_p1& p) noexcept {
+void write_g1(Out& out, const blst_p1& p) {
     out.assign(128, 0);
     if (blst_p1_is_inf(&p)) return;
     blst_p1_affine a;
@@ -61,7 +61,7 @@ void write_g1(Out& out, const blst_p1& p) noexcept {
     write_fp(out.data() + 64, a.y);
 }
 
-void write_g2(Out& out, const blst_p2& p) noexcept {
+void write_g2(Out& out, const blst_p2& p) {
     out.assign(256, 0);
     if (blst_p2_is_inf(&p)) return;
     blst_p2_affine a;
@@ -94,7 +94,7 @@ struct G1Ops {
                           limb_t* scratch) noexcept {
         blst_p1s_mult_pippenger(&out, pts, n, sc, 256, scratch);
     }
-    static void write(Out& out, const Point& p) noexcept { write_g1(out, p); }
+    static void write(Out& out, const Point& p) { write_g1(out, p); }
 };
 
 struct G2Ops {
@@ -111,11 +111,11 @@ struct G2Ops {
                           limb_t* scratch) noexcept {
         blst_p2s_mult_pippenger(&out, pts, n, sc, 256, scratch);
     }
-    static void write(Out& out, const Point& p) noexcept { write_g2(out, p); }
+    static void write(Out& out, const Point& p) { write_g2(out, p); }
 };
 
 template <class Ops>
-bool msm(Bytes in, Out& out) noexcept {
+bool msm(Bytes in, Out& out) {
     using Affine = typename Ops::Affine;
     using Point = typename Ops::Point;
     constexpr size_t kPairLen = Ops::kPointLen + 32;
@@ -169,7 +169,7 @@ bool msm(Bytes in, Out& out) noexcept {
 
 } // namespace
 
-bool run_bls_g1_add(Bytes in, Out& out) noexcept {
+bool run_bls_g1_add(Bytes in, Out& out) {
     blst_p1_affine a, b;
     if (!read_g1(a, in.data(), false) || !read_g1(b, in.data() + 128, false)) return false;
     blst_p1 p;
@@ -179,7 +179,7 @@ bool run_bls_g1_add(Bytes in, Out& out) noexcept {
     return true;
 }
 
-bool run_bls_g2_add(Bytes in, Out& out) noexcept {
+bool run_bls_g2_add(Bytes in, Out& out) {
     blst_p2_affine a, b;
     if (!read_g2(a, in.data(), false) || !read_g2(b, in.data() + 256, false)) return false;
     blst_p2 p;
@@ -189,10 +189,10 @@ bool run_bls_g2_add(Bytes in, Out& out) noexcept {
     return true;
 }
 
-bool run_bls_g1_msm(Bytes in, Out& out) noexcept { return msm<G1Ops>(in, out); }
-bool run_bls_g2_msm(Bytes in, Out& out) noexcept { return msm<G2Ops>(in, out); }
+bool run_bls_g1_msm(Bytes in, Out& out) { return msm<G1Ops>(in, out); }
+bool run_bls_g2_msm(Bytes in, Out& out) { return msm<G2Ops>(in, out); }
 
-bool run_bls_pairing(Bytes in, Out& out) noexcept {
+bool run_bls_pairing(Bytes in, Out& out) {
     const size_t k = in.size() / 384;
     blst_fp12 acc = *blst_fp12_one();
     bool any = false;
@@ -221,7 +221,7 @@ bool run_bls_pairing(Bytes in, Out& out) noexcept {
     return true;
 }
 
-bool run_bls_map_fp_to_g1(Bytes in, Out& out) noexcept {
+bool run_bls_map_fp_to_g1(Bytes in, Out& out) {
     blst_fp u;
     if (!read_fp(u, in.data())) return false;
     blst_p1 p;
@@ -230,7 +230,7 @@ bool run_bls_map_fp_to_g1(Bytes in, Out& out) noexcept {
     return true;
 }
 
-bool run_bls_map_fp2_to_g2(Bytes in, Out& out) noexcept {
+bool run_bls_map_fp2_to_g2(Bytes in, Out& out) {
     blst_fp2 u;
     if (!read_fp2(u, in.data())) return false;
     blst_p2 p;

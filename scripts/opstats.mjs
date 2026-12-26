@@ -40,38 +40,73 @@ const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'ut
 const uni = new Map(), bi = new Map(), tri = new Map();
 const add = (m, k, v) => m.set(k, (m.get(k) || 0) + v);
 let used = 0;
-for (const w of manifest.workloads) {
-  const out = path.join(os.tmpdir(), `opstats-${w.name}.json`);
-  try {
-    execFileSync(bin, ['--workload', path.join(dir, w.file), '--engine', 'guillotine-cpp-tier0', '--mode', 'warm',
-      '--warmup', '0', '--min-samples', '1', '--max-samples', '1', '--target-ms', '1'],
-      { env: { ...process.env, GUILLOTINE_OPSTATS_OUT: out }, stdio: 'ignore' });
-  } catch { continue; }
-  if (!fs.existsSync(out)) continue;
-  const text = fs.readFileSync(out, 'utf8');
-  if (!text.trim()) continue;
-  const j = JSON.parse(text);
-  if (!j.total) continue;
+const failed = [];
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'guillotine-stats-'));
+function checkCounts(entries, maxKey) {
+  if (!Array.isArray(entries)) throw new Error('missing counts');
+  let sum = 0;
+  const keys = new Set();
+  for (const [key, count] of entries) {
+    if (!Number.isSafeInteger(key) || key < 0 || key > maxKey || keys.has(key) ||
+        !Number.isSafeInteger(count) || count < 1) throw new Error('invalid counts');
+    keys.add(key);
+    sum += count;
+  }
+  return sum;
+}
+function collect(w, out) {
+  const result = JSON.parse(execFileSync(bin, ['--workload', path.join(dir, w.file), '--engine', 'guillotine-cpp-tier0',
+    '--mode', 'warm', '--warmup', '0', '--iterations', '1', '--target-ms', '1'],
+    { env: { ...process.env, GUILLOTINE_OPSTATS_OUT: out }, encoding: 'utf8' }));
+  if (!result.success || result.status !== 'ok') throw new Error('benchmark failed');
+  const j = JSON.parse(fs.readFileSync(out, 'utf8'));
+  const ops = checkCounts(j.unigrams, 255);
+  const pairs = checkCounts(j.bigrams, 65535);
+  const triples = checkCounts(j.trigrams, 16777215);
+  if (ops !== j.total || pairs > ops || triples > pairs ||
+      (ops && pairs === ops) || (pairs && triples === pairs) || pairs - triples > ops - pairs)
+    throw new Error('inconsistent totals');
+  // Empty accounts and precompiles can legitimately execute no opcodes.
+  if (!ops) {
+    console.log(w.name + ': 0 opcodes');
+    return;
+  }
   used++;
   if ((process.env.PER_WORKLOAD || '').split(',').includes(w.name)) {
     const u = new Map(), t = new Map();
+    for (const [op, count] of j.unigrams) add(u, names[op], count / ops);
     for (const [key, count] of j.trigrams) {
       const a = (key >> 16) & 255, b = (key >> 8) & 255, c = key & 255;
-      add(u, names[c], count / j.total);
       add(t, `${cls(a)} ${cls(b)} ${cls(c)}`, count / j.total);
     }
     const line = (m, n) => [...m.entries()].sort((x, y) => y[1] - x[1]).slice(0, n)
       .map(([k, v]) => `${k}=${(100 * v).toFixed(1)}%`).join('  ');
     console.log(`\n## ${w.name}: ${j.total} opcodes\n  ops: ${line(u, 28)}\n  tri: ${line(t, 18)}`);
   }
-  // Each workload contributes equally: counts become shares of that workload's executed opcodes.
+  for (const [op, count] of j.unigrams) add(uni, cls(op), count / ops);
+  for (const [key, count] of j.bigrams)
+    add(bi, [key >> 8, key & 255].map(cls).join(' '), count / ops);
   for (const [key, count] of j.trigrams) {
     const a = (key >> 16) & 255, b = (key >> 8) & 255, c = key & 255;
     const share = count / j.total;
-    add(uni, cls(c), share);
-    add(bi, `${cls(b)} ${cls(c)}`, share);
     add(tri, `${cls(a)} ${cls(b)} ${cls(c)}`, share);
   }
+}
+try {
+  for (const [i, w] of manifest.workloads.entries()) {
+    try {
+      collect(w, path.join(scratch, i + '.json'));
+    } catch (e) {
+      failed.push(w.name);
+      console.error(w.name + ': ' + e.message);
+    }
+  }
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true });
+}
+if (failed.length || !used) {
+  console.error('Incomplete opcode census. Failed workloads: ' + failed.join(', ') + '. Counted: ' + used);
+  process.exit(1);
 }
 const show = (title, m) => {
   console.log(`\n== ${title} (mean share of executed opcodes over ${used} workloads)`);

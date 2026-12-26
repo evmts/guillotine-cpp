@@ -28,6 +28,34 @@ Account& State::insert(const Address& a) {
     return acct;
 }
 
+void State::reset_epochs() noexcept {
+    for (auto& a : pool_) {
+        a.warm_epoch = a.created_epoch = a.touched_epoch = a.destructed_epoch = 0;
+        a.storage.reset_epochs();
+    }
+    for (auto& g : graveyard_) g.storage.reset_epochs();
+    epoch = 1;
+}
+
+void State::commit_all() noexcept {
+    journal_.clear();
+    graveyard_.clear();
+    code_keepalive_.clear();
+    touched_.clear();
+    destructed_.clear();
+    log_payload_.erase(0, log_start_);
+    log_start_ = 0;
+    for (auto& a : pool_) a.storage.compact();
+    if (!std::erase_if(pool_, [](const Account& a) { return !a.exists; })) return;
+    std::fill(table_.begin(), table_.end(), nullptr);
+    const size_t mask = table_.size() - 1;
+    for (auto& a : pool_) {
+        size_t i = a.addr.hash() & mask;
+        while (table_[i]) i = (i + 1) & mask;
+        table_[i] = &a;
+    }
+}
+
 void State::revert(const Checkpoint& cp) noexcept {
     // RIPEMD-160 precompile address: a touch of it survives a revert (the consensus quirk
     // inherited from the Spurious Dragon mainnet incident).
@@ -52,7 +80,7 @@ void State::revert(const Checkpoint& cp) noexcept {
         case Kind::Touched:
             if (!(a.addr == ripemd)) a.touched_epoch = 0;
             break;
-        case Kind::Created: a.created_epoch = e.idx; break;
+        case Kind::Created: a.created_epoch = 0; break;
         case Kind::Destructed: a.destructed_epoch = 0; break;
         case Kind::Destroyed: {
             Grave& g = graveyard_[e.idx];
@@ -71,6 +99,7 @@ void State::revert(const Checkpoint& cp) noexcept {
         code_keepalive_.clear();
     }
     log_count = cp.log_count;
+    log_start_ = cp.log_start;
     log_payload_.resize(cp.log_payload_size);
     refund = cp.refund;
 }
@@ -105,19 +134,19 @@ void State::add_log(const Address& addr, std::span<const u256> stack_topics, con
 
 void State::destroy(Account& a) {
     graveyard_.emplace_back();
+    journal_.push({Kind::Destroyed, static_cast<uint32_t>(graveyard_.size() - 1), &a, {}});
     Grave& g = graveyard_.back();
     g.nonce = a.nonce;
     g.balance = a.balance;
     g.code = std::move(a.code);
     g.storage.swap(a.storage);
-    journal_.push({Kind::Destroyed, static_cast<uint32_t>(graveyard_.size() - 1), &a, {}});
     a.exists = false;
     a.nonce = 0;
     a.balance = {};
     a.code = CodeRef{};
 }
 
-void State::finalize_transaction() {
+void State::finalize_transaction(Fork fork) {
     for (Account* a : destructed_) {
         if (a->destructed_epoch == epoch && a->exists) destroy(*a);
     }

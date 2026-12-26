@@ -4,6 +4,7 @@
 // Warmth, original values, transient storage, and per-transaction marks are stamped with
 // a transaction epoch, so starting a transaction clears them all by bumping one counter.
 #pragma once
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
@@ -24,9 +25,9 @@ struct Slot {
     u256 value;
     u256 original;       // value at the start of the transaction; valid when orig_epoch == epoch
     u256 transient;      // live when transient_epoch == epoch
-    uint32_t transient_epoch;
-    uint32_t warm_epoch; // accessed in the transaction when == epoch
-    uint32_t orig_epoch;
+    uint64_t transient_epoch;
+    uint64_t warm_epoch; // accessed in the transaction when == epoch
+    uint64_t orig_epoch;
 };
 
 // Open-addressing slot table. Slots live in a dense vector; indexes stay valid as it grows.
@@ -73,6 +74,17 @@ public:
             if (!s.value.is_zero()) return true;
         return false;
     }
+    void reset_epochs() noexcept {
+        for (auto& s : slots_) s.orig_epoch = s.warm_epoch = s.transient_epoch = 0;
+    }
+
+    // No live journal indexes at the commit boundary. Keep capacity for reuse.
+    void compact() noexcept {
+        if (!std::erase_if(slots_, [](const Slot& s) { return s.value.is_zero(); })) return;
+        std::fill(index_.begin(), index_.end(), 0);
+        for (uint32_t i = 0; i < slots_.size(); ++i)
+            index_[bucket(slots_[i].key, hash(slots_[i].key))] = i + 1;
+    }
     void clear() noexcept {
         slots_.clear();
         index_.clear();
@@ -108,8 +120,8 @@ private:
 
     void grow() {
         const size_t n = index_.empty() ? 16 : (index_.size() - memo_size) * 2;
-        shift_ = static_cast<unsigned>(64 - std::countr_zero(n));
         index_.assign(memo_size + n, 0);
+        shift_ = static_cast<unsigned>(64 - std::countr_zero(n));
         for (uint32_t i = 0; i < slots_.size(); ++i)
             index_[bucket(slots_[i].key, hash(slots_[i].key))] = i + 1;
     }
@@ -125,10 +137,10 @@ struct Account {
     uint64_t nonce = 0;
     u256 balance;
     CodeRef code; // null when the account has no code
-    uint32_t warm_epoch = 0;
-    uint32_t created_epoch = 0;    // created by CREATE/CREATE2/creation tx in this transaction
-    uint32_t destructed_epoch = 0; // scheduled for destruction in this transaction
-    uint32_t touched_epoch = 0;    // EIP-161 touched in this transaction
+    uint64_t warm_epoch = 0;
+    uint64_t created_epoch = 0;    // created by CREATE/CREATE2/creation tx in this transaction
+    uint64_t destructed_epoch = 0; // scheduled for destruction in this transaction
+    uint64_t touched_epoch = 0;    // EIP-161 touched in this transaction
     SlotStore storage;
 
     bool has_code() const noexcept { return code.size() != 0; }
@@ -141,6 +153,7 @@ struct Checkpoint {
     size_t journal_size;
     size_t log_count;
     size_t log_payload_size;
+    size_t log_start;
     int64_t refund;
 };
 
@@ -150,12 +163,11 @@ public:
     State(const State&) = delete;
     State& operator=(const State&) = delete;
 
-    Fork fork = Fork::Osaka;
-    uint32_t epoch = 1;
+    uint64_t epoch = 1;
     int64_t refund = 0;
     size_t log_count = 0;
     ByteView encoded_logs() const noexcept {
-        return {reinterpret_cast<const uint8_t*>(log_payload_.data()), log_payload_.size()};
+        return {reinterpret_cast<const uint8_t*>(log_payload_.data() + log_start_), log_payload_.size() - log_start_};
     }
     // ------------------------------------------------------------ accounts
 
@@ -187,36 +199,35 @@ public:
     // ------------------------------------------------------------ transaction lifecycle
 
     void begin_transaction() noexcept {
-        ++epoch;
+        if (++epoch == 0) reset_epochs();
         refund = 0;
         log_count = 0;
-        log_payload_.clear();
+        log_start_ = log_payload_.size(); // earlier receipts remain available to checkpoints
         touched_.clear();
         destructed_.clear();
     }
 
-    // Drops undo information: the changes so far become permanent.
-    void commit_all() noexcept {
-        journal_.clear();
-        graveyard_.clear();
-        code_keepalive_.clear();
-    }
+    // End of a batch of transactions. Invalidates checkpoints, account references
+    // and slot indexes. Reacquire them after compaction.
+    void commit_all() noexcept;
 
     Checkpoint checkpoint() const noexcept {
-        return {journal_.size(), log_count, log_payload_.size(), refund};
+        return {journal_.size(), log_count, log_payload_.size(), log_start_, refund};
     }
 
     void revert(const Checkpoint& cp) noexcept;
 
     // ------------------------------------------------------------ EIP-2929 access tracking
 
-    [[gnu::always_inline]] bool is_warm(const Account& a) const noexcept { return a.warm_epoch == epoch || (fork >= Fork::Berlin && precompiles::is_precompile(fork, a.addr.b)); }
+    [[gnu::always_inline]] bool is_warm(const Account& a, Fork fork) const noexcept {
+        return a.warm_epoch == epoch || (fork >= Fork::Berlin && precompiles::is_precompile(fork, a.addr.b));
+    }
 
     // Marks the account accessed. Returns true when it was cold.
-    [[gnu::always_inline]] bool warm_account(Account& a) {
-        if (is_warm(a)) [[likely]] return false;
-        a.warm_epoch = epoch;
+    [[gnu::always_inline]] bool warm_account(Account& a, Fork fork) {
+        if (is_warm(a, fork)) [[likely]] return false;
         journal_.push({Kind::WarmAccount, 0, &a, {}});
+        a.warm_epoch = epoch;
         return true;
     }
 
@@ -224,8 +235,8 @@ public:
     [[gnu::always_inline]] bool warm_slot(Account& a, uint32_t idx) {
         Slot& s = a.storage.at(idx);
         if (s.warm_epoch == epoch) [[likely]] return false;
-        s.warm_epoch = epoch;
         journal_.push({Kind::WarmSlot, idx, &a, {}});
+        s.warm_epoch = epoch;
         return true;
     }
 
@@ -310,7 +321,8 @@ public:
         a.code = std::move(code);
     }
     void mark_created(Account& a) {
-        journal_.push({Kind::Created, a.created_epoch, &a, {}});
+        if (a.created_epoch == epoch) return;
+        journal_.push({Kind::Created, 0, &a, {}});
         a.created_epoch = epoch;
     }
     bool created_in_tx(const Account& a) const noexcept { return a.created_epoch == epoch; }
@@ -330,7 +342,7 @@ public:
 
     // End-of-transaction cleanup: destroys self-destructed accounts and, from Spurious
     // Dragon, touched empty accounts.
-    void finalize_transaction();
+    void finalize_transaction(Fork fork);
 
     // ------------------------------------------------------------ logs
 
@@ -382,6 +394,8 @@ private:
 
     [[gnu::noinline]] Account& insert(const Address& a);
 
+    void reset_epochs() noexcept;
+    size_t log_start_ = 0;
     std::string log_payload_; // concatenated RLP entries, without the outer list prefix
     std::vector<Account*> table_;
     std::deque<Account> pool_;
@@ -404,8 +418,9 @@ private:
 
     private:
         [[gnu::noinline]] void grow() {
-            cap_ = cap_ == 0 ? 256 : cap_ * 2;
-            data_ = static_cast<JournalEntry*>(std::realloc(data_, cap_ * sizeof(JournalEntry)));
+            const size_t next = cap_ == 0 ? 256 : cap_ * 2;
+            data_ = allocation::grow(data_, next);
+            cap_ = next;
         }
         JournalEntry* data_ = nullptr;
         size_t size_ = 0;

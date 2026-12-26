@@ -18,7 +18,7 @@ EEST_URL=$("$CFBOX" sign --hours 24 cache/guillotine-eest-v21.0.3.tzst)
 W45_URL=$("$CFBOX" sign --hours 24 cache/evm2-turbo-workloads-45.tzst)
 GUIL_URL=$("$CFBOX" sign --hours 24 cache/evm2-turbo-guillotine-bins.tzst)
 HC_URL=$("$CFBOX" sign --hours 24 cache/evm-hillclimb-suite.tzst)
-BUILD_URL=$("$CFBOX" sign --hours 24 cache/guillotine-cpp-build.tzst)
+BUILD_URL=$("$CFBOX" sign --hours 24 cache/guillotine-cpp-build-release-v2.tzst)
 
 "$CFBOX" run --cpu 4 --r2 \
   --env "DEPS_URL=$DEPS_URL" \
@@ -57,7 +57,12 @@ if [[ "$NEED_HILLCLIMB" == "1" ]]; then
   P5=$!
 fi
 if [[ "$USE_BUILD_CACHE" == "1" ]]; then
-  (curl -fsS "$BUILD_URL" 2>/dev/null | zstd -dcq | tar -xf - -C /work || true) &
+  CACHE_DIR=$(mktemp -d)
+  (if curl -fsS "$BUILD_URL" | zstd -dcq | tar -xf - -C "$CACHE_DIR"; then
+     touch "$CACHE_DIR/complete"
+   else
+     echo "Build cache unavailable. Continuing without it." >&2
+   fi) &
   P6=$!
 fi
 for pid in "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"; do
@@ -68,8 +73,12 @@ export EEST_DIR=/tmp/eest/fixtures/state_tests
 export CC=clang-20
 export CXX=clang++-20
 cd /work
+if [[ "$USE_BUILD_CACHE" == "1" && -f "${CACHE_DIR:-}/complete" ]]; then
+  bash scripts/build_cache.sh restore "$CACHE_DIR"
+fi
 bash -euo pipefail -c "$USER_CMD"
 if [[ "$SAVE_BUILD_CACHE" == "1" && -d /work/build ]]; then
+  bash scripts/build_cache.sh stamp
   tar -cf - -C /work build | zstd -1 -T4 -q -o /tmp/build.tzst
   node /work/scripts/r2_put.mjs /tmp/build.tzst "$BUILD_URL"
   rm -f /tmp/build.tzst

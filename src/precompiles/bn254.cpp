@@ -69,7 +69,7 @@ bool read_g2(mclBnG2& q, const uint8_t* in) noexcept {
     return mclBnG2_isValid(&q) == 1; // on curve and order r (verifyOrderG2 is on)
 }
 
-void write_g1(Out& out, const mclBnG1& p) noexcept {
+void write_g1(Out& out, const mclBnG1& p) {
     out.assign(64, 0);
     if (mclBnG1_isZero(&p)) return;
     mclBnG1 n;
@@ -80,7 +80,7 @@ void write_g1(Out& out, const mclBnG1& p) noexcept {
 
 } // namespace
 
-bool run_bn254_add(Bytes in, Out& out) noexcept {
+bool run_bn254_add(Bytes in, Out& out) {
     if (!init_mcl()) return false;
     uint8_t buf[128] = {};
     if (!in.empty()) std::memcpy(buf, in.data(), in.size() < 128 ? in.size() : 128);
@@ -91,7 +91,7 @@ bool run_bn254_add(Bytes in, Out& out) noexcept {
     return true;
 }
 
-bool run_bn254_mul(Bytes in, Out& out) noexcept {
+bool run_bn254_mul(Bytes in, Out& out) {
     if (!init_mcl()) return false;
     uint8_t buf[96] = {};
     if (!in.empty()) std::memcpy(buf, in.data(), in.size() < 96 ? in.size() : 96);
@@ -105,7 +105,7 @@ bool run_bn254_mul(Bytes in, Out& out) noexcept {
     return true;
 }
 
-bool run_bn254_pairing(Bytes in, Out& out) noexcept {
+bool run_bn254_pairing(Bytes in, Out& out) {
     if (!init_mcl()) return false;
     const size_t k = in.size() / 192;
     thread_local std::vector<mclBnG1> ps;

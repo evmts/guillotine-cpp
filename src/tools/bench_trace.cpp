@@ -54,22 +54,7 @@ std::string_view op_name(uint8_t o, Fork fork) {
     return opcode_names()[o];
 }
 
-std::string quote(std::string_view text) {
-    constexpr char digits[] = "0123456789abcdef";
-    std::string escaped = "\"";
-    for (unsigned char c : text) {
-        if (c == '"' || c == '\\') escaped += '\\';
-        if (c < 32) {
-            escaped += "\\u00";
-            escaped += digits[c >> 4];
-            escaped += digits[c & 15];
-        } else {
-            escaped += static_cast<char>(c);
-        }
-    }
-    escaped += '"';
-    return escaped;
-}
+using bench_cli::quote;
 
 void write_word(std::FILE* out, const u256& value) {
     uint8_t bytes[32];
@@ -218,10 +203,11 @@ int write_trace(yyjson_val* root, const Options& options, uint64_t wall_ns, size
     using namespace guillotine;
     using namespace guillotine::trace;
     using namespace guillotine::bench;
+    using bench_cli::quote;
     const bool steps = !options.trace.empty();
     const std::string& path = steps ? options.trace : options.profile;
     Fork fork;
-    if (!parse_fork(str(yyjson_obj_get(root, "hardfork")), fork)) return 1;
+    if (!parse_fork(str(yyjson_obj_get(root, "hardfork"), "hardfork"), fork)) return 1;
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
         path == "-" ? nullptr : std::fopen(path.c_str(), "w"), std::fclose);
     std::FILE* out = path == "-" ? stdout : file.get();
@@ -259,8 +245,9 @@ int write_trace(yyjson_val* root, const Options& options, uint64_t wall_ns, size
     }
     std::ostringstream line;
     line << (steps ? "{\"summary\":true" : "{\"schema_version\":1")
-         << ",\"engine\":" << quote(options.engine) << ",\"workload\":" << quote(str(yyjson_obj_get(root, "name")));
-    if (!steps) line << ",\"mode\":" << quote(options.mode);
+         << ",\"engine\":" << quote(options.engine) << ",\"workload\":" << quote(str(yyjson_obj_get(root, "name"), "name"));
+    if (!steps) line << ",\"mode\":" << quote(options.mode)
+                     << ",\"warmup_runs\":" << (warm_runs ? warm_runs - 1 : 0);
     line << ",\"success\":" << (result.ok ? "true" : "false") << ",\"gas_used\":" << result.gas_used
          << ",\"output_hex\":\"0x" << to_hex(result.output) << '"';
     if (steps) line << ",\"steps\":" << counters.steps;

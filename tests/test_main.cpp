@@ -11,5 +11,9 @@ int main(int argc, char** argv) {
         if (gtest::failures() != before) std::fprintf(stderr, "FAILED: %s\n", c.name);
     }
     std::printf("UNIT TESTS: cases=%d checks=%d failures=%d\n", ran, gtest::checks(), gtest::failures());
+    if (ran == 0) {
+        std::fprintf(stderr, "No tests matched %s\n", filter ? filter : "(all)");
+        return 1;
+    }
     return gtest::failures() == 0 ? 0 : 1;
 }

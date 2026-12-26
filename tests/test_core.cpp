@@ -17,7 +17,7 @@ TEST_CASE(keccak_known_answers) {
     keccak256(reinterpret_cast<const uint8_t*>("abc"), 3, h);
     CHECK_EQ(gtest::hex(h, 32), "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45");
 
-    // The fixed-size fast paths agree with the general routine, as does a multi-block input.
+    // The fixed-size fast paths agree with the general routine.
     uint8_t buf[300];
     for (int i = 0; i < 300; ++i) buf[i] = static_cast<uint8_t>(i * 7 + 1);
     uint8_t a[32], b[32];
@@ -27,15 +27,16 @@ TEST_CASE(keccak_known_answers) {
     keccak256(buf, 64, a);
     keccak256_64(buf, b);
     CHECK(std::memcmp(a, b, 32) == 0);
-    keccak256(buf, 136, a);
-    keccak256(buf, 135, b);
-    CHECK(std::memcmp(a, b, 32) != 0);
-    // 200 'a' bytes spans two rate blocks.
-    std::vector<uint8_t> as(200, 'a');
-    keccak256(as.data(), as.size(), h);
-    uint8_t h2[32];
-    keccak256(as.data(), as.size(), h2);
-    CHECK(std::memcmp(h, h2, 32) == 0);
+    // Independently computed Keccak-256 (Ethereum padding) of repeated 'a'.
+    const Bytes input(200, 'a');
+    keccak256(input.data(), 135, h);
+    CHECK_EQ(gtest::hex(h, 32), "34367dc248bbd832f4e3e69dfaac2f92638bd0bbd18f2912ba4ef454919cf446");
+    keccak256(input.data(), 136, h);
+    CHECK_EQ(gtest::hex(h, 32), "a6c4d403279fe3e0af03729caada8374b5ca54d8065329a3ebcaeb4b60aa386e");
+    keccak256(input.data(), 137, h);
+    CHECK_EQ(gtest::hex(h, 32), "d869f639c7046b4929fc92a4d988a8b22c55fbadb802c0c66ebcd484f1915f39");
+    keccak256(input.data(), 200, h);
+    CHECK_EQ(gtest::hex(h, 32), "96ea54061def936c4be90b518992fdc6f12f535068a256229aca54267b4d084d");
 }
 
 TEST_CASE(rlp_known_encodings) {
@@ -157,9 +158,11 @@ TEST_CASE(storage_memo_growth_account_replacement_and_rollback) {
     st.set_storage(a, first, 16);
     st.commit_all();
     st.begin_transaction();
-    CHECK_EQ(st.tload(a, 0), u256{});
-    CHECK_EQ(st.original(a.storage.at(first)), u256{16});
-    CHECK(st.warm_slot(a, first));
+    auto& committed = st.get(addr);
+    const auto idx = committed.storage.get(0);
+    CHECK_EQ(st.tload(committed, 0), u256{});
+    CHECK_EQ(st.original(committed.storage.at(idx)), u256{16});
+    CHECK(st.warm_slot(committed, idx));
 }
 
 TEST_CASE(log_encoding_and_nested_rollback) {

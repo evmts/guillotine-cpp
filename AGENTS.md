@@ -20,8 +20,8 @@ Build a complete, production-grade, ultra-fast open-source **C++23** implementat
 - **NEVER** compile locally or download EEST fixtures onto this Mac. Keep this local workspace source-only (<5 MB).
 - **ALWAYS** run builds, unit tests, EEST runs, and benchmarks inside Cloudflare Containers via `./scripts/cf_run.sh`:
   - Build & unit test: `./scripts/cf_run.sh "cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build && ./build/guillotine_cpp_tests"`
-  - Run EEST (`66,652` cases at `$EEST_DIR`): `NEED_EEST=1 ./scripts/cf_run.sh "./build/guillotine-cpp-eest --dir \$EEST_DIR --threads 4"` (pass `USE_BUILD_CACHE=1 SAVE_BUILD_CACHE=1` to reuse incremental CMake builds on R2!)
-  - Run 45-workload cross-EVM benchmark vs Zig Guillotine: `NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh "..."`
+  - Run EEST (`66,652` cases at `$EEST_DIR`): `NEED_EEST=1 ./scripts/cf_run.sh "./scripts/ci.sh eest"` (pass `USE_BUILD_CACHE=1 SAVE_BUILD_CACHE=1` to reuse compatible Release builds on R2)
+  - Run 45-workload cross-EVM benchmark vs Zig Guillotine: `NEED_BENCH=1 USE_BUILD_CACHE=1 ./scripts/cf_run.sh "./scripts/ci.sh parity"`
 - Available in `/opt/evm-deps` inside Cloudflare:
   - Headers (`/opt/evm-deps/include`): `secp256k1.h`, `secp256k1_recovery.h`, `blst.h`, `ckzg.h`, `yyjson.h`, `mcl/bn_c256.h`, `mcl/bn256.hpp`
   - Static libs (`/opt/evm-deps/lib`): `libckzg.a`, `libblst.a`, `libsecp256k1.a`, `libmcl.a`, `libyyjson.a` (+ system `-lgmp -lcrypto -lpthread -lm`)

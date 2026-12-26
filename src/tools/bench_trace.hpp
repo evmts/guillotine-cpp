@@ -2,10 +2,28 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <yyjson.h>
 
 namespace bench_cli {
+
+inline std::string quote(std::string_view text) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string escaped = "\"";
+    for (unsigned char c : text) {
+        if (c == '"' || c == '\\') escaped += '\\';
+        if (c < 32) {
+            escaped += "\\u00";
+            escaped += digits[c >> 4];
+            escaped += digits[c & 15];
+        } else {
+            escaped += static_cast<char>(c);
+        }
+    }
+    escaped += '"';
+    return escaped;
+}
 
 struct Options {
     std::string workload;

@@ -106,7 +106,7 @@ uint64_t modexp_gas(bool berlin, bool osaka, uint64_t base_len, uint64_t exp_len
     return clamp64(product / 20);
 }
 
-bool run_modexp(bool berlin, bool osaka, Bytes in, uint64_t gas_limit, uint64_t& gas_cost, Out& out) noexcept {
+bool run_modexp(bool berlin, bool osaka, Bytes in, uint64_t gas_limit, uint64_t& gas_cost, Out& out) {
     const uint64_t base_len = read_len(in, 0);
     const uint64_t exp_len = read_len(in, 32);
     const uint64_t mod_len = read_len(in, 64);

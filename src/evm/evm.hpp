@@ -45,6 +45,10 @@ struct BlockContext {
     // keccak256(decimal block number) is used.
     Hash256 (*block_hash)(void* ctx, uint64_t number) = nullptr;
     void* block_hash_ctx = nullptr;
+    std::optional<uint32_t> max_blobs_per_block; // optional custom blob schedule
+    uint32_t blob_limit(Fork fork) const noexcept {
+        return max_blobs_per_block.value_or(fork >= Fork::Prague ? 9u : 6u);
+    }
 };
 
 struct AccessListEntry {
@@ -79,9 +83,6 @@ struct Transaction {
     u256 max_fee_per_blob_gas;
     std::vector<Authorization> authorizations;
     std::optional<u256> chain_id;
-    // Blob count limit for the block's fork (EIP-4844 / EIP-7691), and the per-transaction
-    // limit (EIP-7594, Osaka).
-    uint32_t max_blobs_per_block = 6;
 };
 
 enum class TxError : uint8_t {
@@ -108,6 +109,8 @@ enum class TxError : uint8_t {
     InvalidSignature,
     ChainIdMismatch,
     GasPriceOverflow,
+    InvalidFields,
+    AuthorizationOverflow,
 };
 
 const char* tx_error_name(TxError e) noexcept;
@@ -165,6 +168,10 @@ struct DepthSlot {
 
 // One executing call frame. Hot fields first.
 struct Frame {
+#ifdef GUILLOTINE_OPSTATS
+    uint32_t stats_recent = 0;
+    uint8_t stats_length = 0;
+#endif
 #ifdef GUILLOTINE_TRACE
     // Child frames have independent opcode history. A parent resumes its
     // history after returning from a child.
@@ -230,6 +237,8 @@ public:
     // journal: the caller commits them (State::commit_all) or reverts to a checkpoint.
     TxResult transact(const Transaction& tx);
 
+    // One delegation hop. Nested calls also charge access to the delegate.
+    Code* resolve_code(Account& target, uint64_t* access_cost = nullptr);
     CallResult call(const Message& msg);
     CallResult create(const Message& msg, uint64_t sender_nonce);
 
@@ -256,8 +265,8 @@ private:
 // Runs a prepared frame to completion (interp.cpp).
 void run_frame(Frame& f);
 
-// Writes executed-opcode trigram counts as JSON; empty unless built with GUILLOTINE_OPSTATS.
-void opstats_dump(std::FILE* out);
+// Writes executed-opcode counts as JSON. False if unavailable or writing failed.
+bool opstats_dump(std::FILE* out);
 
 // Address derivation.
 Address create_address(const Address& sender, uint64_t nonce) noexcept;

@@ -20,30 +20,30 @@ void ripemd160(const uint8_t* data, size_t len, uint8_t out[20]) noexcept;
 void blake2b_compress(uint32_t rounds, uint64_t h[8], const uint64_t m[16], const uint64_t t[2], bool final_block) noexcept;
 
 // secp256k1 public-key recovery (ecrecover.cpp). Writes the 32-byte padded address or nothing.
-void run_ecrecover(Bytes in, Out& out) noexcept;
+void run_ecrecover(Bytes in, Out& out);
 
 // P-256 verification, EIP-7951 (p256.cpp). Writes 32-byte 1 on success, nothing otherwise.
-void run_p256verify(Bytes in, Out& out) noexcept;
+void run_p256verify(Bytes in, Out& out);
 
 // BN254 / alt_bn128 (bn254.cpp).
-bool run_bn254_add(Bytes in, Out& out) noexcept;
-bool run_bn254_mul(Bytes in, Out& out) noexcept;
-bool run_bn254_pairing(Bytes in, Out& out) noexcept; // caller has checked len % 192 == 0
+bool run_bn254_add(Bytes in, Out& out);
+bool run_bn254_mul(Bytes in, Out& out);
+bool run_bn254_pairing(Bytes in, Out& out); // caller has checked len % 192 == 0
 
 // BLS12-381, EIP-2537 (bls12_381.cpp). Callers have validated input lengths.
-bool run_bls_g1_add(Bytes in, Out& out) noexcept;
-bool run_bls_g2_add(Bytes in, Out& out) noexcept;
-bool run_bls_g1_msm(Bytes in, Out& out) noexcept;
-bool run_bls_g2_msm(Bytes in, Out& out) noexcept;
-bool run_bls_pairing(Bytes in, Out& out) noexcept;
-bool run_bls_map_fp_to_g1(Bytes in, Out& out) noexcept;
-bool run_bls_map_fp2_to_g2(Bytes in, Out& out) noexcept;
+bool run_bls_g1_add(Bytes in, Out& out);
+bool run_bls_g2_add(Bytes in, Out& out);
+bool run_bls_g1_msm(Bytes in, Out& out);
+bool run_bls_g2_msm(Bytes in, Out& out);
+bool run_bls_pairing(Bytes in, Out& out);
+bool run_bls_map_fp_to_g1(Bytes in, Out& out);
+bool run_bls_map_fp2_to_g2(Bytes in, Out& out);
 
 // KZG point evaluation, EIP-4844 (kzg.cpp). Caller has checked len == 192.
-bool run_point_evaluation(Bytes in, Out& out) noexcept;
+bool run_point_evaluation(Bytes in, Out& out);
 
 // MODEXP (modexp.cpp). Returns false on invalid input or out of gas; sets `gas_cost`.
-bool run_modexp(bool berlin, bool osaka, Bytes in, uint64_t gas_limit, uint64_t& gas_cost, Out& out) noexcept;
+bool run_modexp(bool berlin, bool osaka, Bytes in, uint64_t gas_limit, uint64_t& gas_cost, Out& out);
 // Gas only, exposed for tests. Lengths saturate at UINT64_MAX.
 uint64_t modexp_gas(bool berlin, bool osaka, uint64_t base_len, uint64_t exp_len, uint64_t mod_len,
                     const uint8_t exp_head[32]) noexcept;

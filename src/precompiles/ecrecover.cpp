@@ -24,7 +24,7 @@ inline bool in_scalar_range(const uint8_t x[32]) noexcept {
 
 } // namespace
 
-void run_ecrecover(Bytes in, Out& out) noexcept {
+void run_ecrecover(Bytes in, Out& out) {
     uint8_t padded[128];
     const uint8_t* buf = in.data();
     if (in.size() < sizeof padded) {

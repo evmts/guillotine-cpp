@@ -13,6 +13,9 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+#ifdef GUILLOTINE_OPSTATS
+#include <map>
+#endif
 #include <utility>
 #include <vector>
 
@@ -45,14 +48,16 @@ namespace {
 
 #ifdef GUILLOTINE_OPSTATS
 // Executed-opcode n-gram counters (Tier 0 only), used to choose superinstructions.
-thread_local std::unique_ptr<uint32_t[]> g_trigrams; // [a][b][c] -> count
+thread_local std::map<uint32_t, uint64_t> g_unigrams, g_bigrams, g_trigrams;
 thread_local uint64_t g_opcount = 0;
-thread_local uint32_t g_prev = 0;            // the previous two opcodes
-inline void opstats_record(uint8_t opcode) {
-    if (g_trigrams == nullptr) g_trigrams = std::make_unique<uint32_t[]>(1u << 24);
-    g_prev = ((g_prev << 8) | opcode) & 0xffffff;
-    ++g_trigrams[g_prev];
+inline void opstats_record(Frame& f, const uint8_t* pc) {
+    if (pc >= f.code + f.code_size) return;
     ++g_opcount;
+    ++g_unigrams[*pc];
+    f.stats_recent = ((f.stats_recent << 8) | *pc) & 0xffffff;
+    if (f.stats_length) ++g_bigrams[f.stats_recent & 0xffff];
+    if (f.stats_length == 2) ++g_trigrams[f.stats_recent];
+    else ++f.stats_length;
 }
 #endif
 
@@ -123,14 +128,14 @@ constexpr uint64_t kMemLimit = 1ULL << 32;
 
 #define PC0 (reinterpret_cast<const uint8_t*>(ip))
 #ifdef GUILLOTINE_OPSTATS
-#define OPSTAT(opcode) opstats_record(opcode)
+#define OPSTAT(pc) opstats_record(*f, pc)
 #else
-#define OPSTAT(opcode) ((void)0)
+#define OPSTAT(pc) ((void)0)
 #endif
 #define DISPATCH0()                                                                                                    \
     do {                                                                                                               \
         OBSERVE_RAW();                                                                                                 \
-        OPSTAT(*PC0);                                                                                                  \
+        OPSTAT(PC0);                                                                                                   \
         MUSTTAIL return static_cast<const Handler*>(f->tbl0)[*PC0](PASS);                                              \
     } while (0)
 #define DISPATCH1() do { OBSERVE_SCHEDULE(); MUSTTAIL return ip->fn(PASS); } while (0)
@@ -164,7 +169,7 @@ ALWAYS_INLINE uint64_t memory_cost(uint64_t words) noexcept { return 3 * words +
 
 // Grows frame memory to cover [0, end) and charges the expansion. Returns the remaining
 // gas: negative when the expansion is unaffordable.
-NOINLINE int64_t grow_memory(Frame* f, int64_t gas, uint64_t end) noexcept {
+NOINLINE int64_t grow_memory(Frame* f, int64_t gas, uint64_t end) {
     const uint64_t new_words = (end + 31) / 32;
     const uint64_t old_words = f->mem_size / 32;
     const uint64_t cost = memory_cost(new_words) - memory_cost(old_words);
@@ -175,8 +180,7 @@ NOINLINE int64_t grow_memory(Frame* f, int64_t gas, uint64_t end) noexcept {
     if (new_size > slot->mem_cap) {
         uint64_t cap = slot->mem_cap == 0 ? 4096 : slot->mem_cap * 2;
         while (cap < new_size) cap *= 2;
-        uint8_t* p = static_cast<uint8_t*>(std::realloc(slot->mem, cap));
-        if (p == nullptr) return -1;
+        uint8_t* p = allocation::grow(slot->mem, cap);
         slot->mem = p;
         slot->mem_cap = cap;
         f->mem = p;
@@ -192,7 +196,7 @@ ALWAYS_INLINE bool fail(Frame* f, Status s) noexcept {
 }
 
 // Validates a (offset, size) memory operand pair and expands memory, charging f->gas.
-ALWAYS_INLINE bool mem_region(Frame* f, const u256& off, const u256& size, uint64_t& o, uint64_t& n) noexcept {
+ALWAYS_INLINE bool mem_region(Frame* f, const u256& off, const u256& size, uint64_t& o, uint64_t& n) {
     if (size.is_zero()) {
         o = 0;
         n = 0;
@@ -495,7 +499,7 @@ bool slow_keccak(Frame* f, u256* sp) {
 
 // Charges the EIP-2929 cold-account surcharge; the table already holds the warm cost.
 ALWAYS_INLINE bool access_account(Frame* f, Account& a) {
-    if (f->fork >= Fork::Berlin && f->state->warm_account(a)) return charge(f, 2500);
+    if (f->fork >= Fork::Berlin && f->state->warm_account(a, f->fork)) return charge(f, 2500);
     return true;
 }
 
@@ -704,7 +708,7 @@ bool slow_selfdestruct(Frame* f, u256* sp) {
     Account& self = *f->acct;
     Account& beneficiary = st.get(Address::from_word(sp[0]));
 
-    if (fork >= Fork::Berlin && st.warm_account(beneficiary)) {
+    if (fork >= Fork::Berlin && st.warm_account(beneficiary, fork)) {
         if (!charge(f, 2600)) return false;
     }
     if (fork >= Fork::SpuriousDragon) {
@@ -758,16 +762,9 @@ bool slow_call(Frame* f, u256* sp) {
 
     Account& target = st.get(dst);
     uint64_t cost = 0;
-    if (fork >= Fork::Berlin && st.warm_account(target)) cost += 2500;
+    if (fork >= Fork::Berlin && st.warm_account(target, fork)) cost += 2500;
 
-    // EIP-7702: a delegated account runs the code of its delegate.
-    Code* code = target.code.get();
-    if (fork >= Fork::Prague && code != nullptr && code->is_delegation()) {
-        Account& delegate = st.get(code->delegation_target());
-        cost += st.warm_account(delegate) ? 2600 : 100;
-        code = delegate.code.get();
-    }
-
+    Code* code = f->evm->resolve_code(target, &cost);
     if (!value.is_zero()) cost += 9000;
     if (K == CallKind::Call) {
         if (fork >= Fork::SpuriousDragon) {
@@ -1683,7 +1680,14 @@ struct Analyzer {
         const uint8_t o = code[pc];
         if (o < op::PUSH0 || o > op::PUSH32 || !defined(o)) return 0;
         const uint32_t n = static_cast<uint32_t>(o - op::PUSH0);
-        value = n == 0 ? u256{} : u256::from_be_partial(code + pc + 1, n); // padding makes the read safe
+        const uint32_t available = size - pc - 1;
+        if (available >= n) {
+            value = u256::from_be_partial(code + pc + 1, n);
+        } else {
+            uint8_t padded[32]{};
+            std::memcpy(padded + 32 - n, code + pc + 1, available);
+            value = u256::from_be(padded);
+        }
         return 1 + n;
     }
 
@@ -2168,11 +2172,11 @@ struct Analyzer {
 };
 
 Program* new_program(uint32_t n, bool partial) {
-    auto* p = new Program;
+    auto p = std::make_unique<Program>();
     p->code_size = n;
     p->partial = partial;
     p->jump_map = std::make_unique<const Item*[]>(n);
-    return p;
+    return p.release();
 }
 
 NOINLINE const Item* compile_region(Frame* f, uint32_t pc) {
@@ -2196,25 +2200,31 @@ Program* analyze(const uint8_t* code, uint32_t size, Fork fork, bool fusion) {
     trace::CompileTimer timer;
     trace::promoted();
 #endif
-    Program* p = new_program(size, false);
+    std::unique_ptr<Program> p(new_program(size, false));
     Analyzer a(code, size, fork, fusion, *p);
     a.run(*p, 0);
-    return p;
+    return p.release();
 }
 
-void opstats_dump(std::FILE* out) {
+bool opstats_dump(std::FILE* out) {
 #ifdef GUILLOTINE_OPSTATS
-    if (g_trigrams == nullptr) return;
-    std::fprintf(out, "{\"total\":%llu,\"trigrams\":[", static_cast<unsigned long long>(g_opcount));
-    bool first = true;
-    for (uint32_t i = 0; i < (1u << 24); ++i) {
-        if (g_trigrams[i] == 0) continue;
-        std::fprintf(out, "%s[%u,%u]", first ? "" : ",", i, g_trigrams[i]);
-        first = false;
-    }
-    std::fprintf(out, "]}\n");
+    std::fprintf(out, "{\"total\":%llu", static_cast<unsigned long long>(g_opcount));
+    const auto emit = [&](const char* name, const auto& counts) {
+        std::fprintf(out, ",\"%s\":[", name);
+        bool first = true;
+        for (const auto& [key, count] : counts) {
+            std::fprintf(out, "%s[%u,%llu]", first ? "" : ",", key, static_cast<unsigned long long>(count));
+            first = false;
+        }
+        std::fputc(']', out);
+    };
+    emit("unigrams", g_unigrams);
+    emit("bigrams", g_bigrams);
+    emit("trigrams", g_trigrams);
+    std::fprintf(out, "}\n");
+    return !std::ferror(out);
 #else
-    (void)out;
+    return false;
 #endif
 }
 
@@ -2253,6 +2263,9 @@ void run_frame(Frame& f) {
     }
 #ifdef GUILLOTINE_TRACE
     trace::raw(f, f.code, sp, f.gas, {});
+#endif
+#ifdef GUILLOTINE_OPSTATS
+    opstats_record(f, f.code);
 #endif
     tbl.t0[fk][f.code[0]](reinterpret_cast<const Item*>(f.code), sp, f.gas, &f, 0, 0, 0, 0);
 }

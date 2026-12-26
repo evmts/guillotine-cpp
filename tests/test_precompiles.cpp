@@ -3,6 +3,8 @@
 // JSON files (prague/eip2537 vectors, osaka/eip7951 secp256r1_test.json, osaka/eip7883 vectors.json,
 // cancun/eip4844 go_kzg_4844_verify_kzg_proof.json).
 #include <cstring>
+#include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1796,6 +1798,30 @@ const Vector kVectors[] = {
         ""},
 };
 } // namespace
+
+// Run before the first valid vector initializes the process-wide setup.
+TEST_CASE(precompile_kzg_setup_retry) {
+    for (const Vector& v : kVectors) {
+        if (v.addr != 10 || !v.ok) continue;
+        const char* key = "GUILLOTINE_KZG_TRUSTED_SETUP";
+        const char* old = std::getenv(key);
+        const std::string saved = old ? old : "";
+        const bool present = old != nullptr;
+        CHECK_EQ(setenv(key, "/dev/null/missing-setup", 1), 0);
+        bool failed = false;
+        try {
+            (void)run(v.fork, v.addr, v.input);
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        CHECK_EQ(present ? setenv(key, saved.c_str(), 1) : unsetenv(key), 0);
+        CHECK(failed);
+        const auto result = run(v.fork, v.addr, v.input);
+        CHECK(result.ok && result.out == v.expected);
+        return;
+    }
+    CHECK(false);
+}
 
 TEST_CASE(precompile_eest_vectors) {
     for (const Vector& v : kVectors) {

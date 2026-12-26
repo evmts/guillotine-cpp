@@ -69,13 +69,13 @@ inline uint64_t msm_gas(uint64_t k, uint64_t mul_cost, const uint16_t (&table)[1
 
 // Charges a fixed `cost`, then runs `fn`; out-of-gas and invalid input both fail.
 template <class Fn>
-inline Result charged(uint64_t cost, uint64_t gas_limit, Fn&& fn) noexcept {
+inline Result charged(uint64_t cost, uint64_t gas_limit, Fn&& fn) {
     if (gas_limit < cost) return kFail;
     if (!fn()) return kFail;
     return {true, cost};
 }
 
-Result run_blake2f(Bytes in, uint64_t gas_limit, Out& out) noexcept {
+Result run_blake2f(Bytes in, uint64_t gas_limit, Out& out) {
     if (in.size() != 213) return kFail;
     const uint8_t* p = in.data();
     const uint32_t rounds = static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 |
@@ -94,7 +94,7 @@ Result run_blake2f(Bytes in, uint64_t gas_limit, Out& out) noexcept {
 }
 
 Result dispatch(Fork fork, unsigned idx, std::span<const uint8_t> input, uint64_t gas_limit,
-                std::vector<uint8_t>& output) noexcept {
+                std::vector<uint8_t>& output) {
     const bool istanbul = fork >= Fork::Istanbul;
     const size_t n = input.size();
 

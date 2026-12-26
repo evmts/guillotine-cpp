@@ -1,5 +1,5 @@
 // End-to-end interpreter checks. Every program runs in four configurations (Tier 0 only,
-// adaptive, eager Tier 1, eager Tier 1 without fusion); all must agree exactly on status,
+// adaptive, eager Tier 1, eager Tier 1 without fusion); all must agree on halt class,
 // gas, output, and post-state root.
 #include <initializer_list>
 
@@ -320,28 +320,45 @@ TEST_CASE(evm_tiers_agree_on_random_programs) {
                               0x18, 0x19, 0x1b, 0x1c, 0x1d, 0x20, 0x30, 0x33, 0x34, 0x35, 0x36, 0x38, 0x3d, 0x50,
                               0x51, 0x52, 0x53, 0x54, 0x55, 0x58, 0x59, 0x5a, 0x5b, 0x5b, 0x5c, 0x5d, 0x5f, 0x80,
                               0x81, 0x82, 0x90, 0x91, 0xa0, 0xa1, 0x5b, 0x56, 0x57, 0x37, 0x39, 0x5e, 0x1e, 0x0b};
-    const Bytes callee = hex("5f35600101" "5f5260205ff3");
+    const Bytes callee = hex("60003560010160005260206000f3");
+    unsigned coverage[8]{};
+    const auto epilogue = [](Fork f) {
+        return hex(f >= Fork::Shanghai ? "5b5f5560015500" : "5b60005560015500");
+    };
+    for (const auto fork : forks) {
+        auto observable = hex("6007602a");
+        const auto tail = epilogue(fork);
+        observable.insert(observable.end(), tail.begin(), tail.end());
+        const auto out = run(fork, observable);
+        CHECK_EQ(out.status, Status::Success);
+        CHECK_EQ(out.slot0, u256{42});
+    }
     for (int iter = 0; iter < 12000; ++iter) {
         Bytes code;
         const size_t len = 8 + next() % 120;
-        std::vector<size_t> dests;
+        const Fork fork = forks[iter % 6];
         while (code.size() < len) {
             const uint64_t r = next() % 100;
             if (r < 45) { // small push
+                ++coverage[0];
                 code.push_back(0x60);
                 code.push_back(static_cast<uint8_t>(next() % (r < 15 ? 256 : 12)));
             } else if (r < 50) { // push of a plausible jump target, then JUMP or JUMPI
+                ++coverage[1];
                 code.push_back(0x60);
                 code.push_back(static_cast<uint8_t>(next() % (len + 4)));
                 if (next() % 3 != 0) code.push_back(static_cast<uint8_t>(0x56 + next() % 2));
             } else if (r < 53) { // wide push
+                ++coverage[2];
                 const uint8_t n = static_cast<uint8_t>(1 + next() % 32);
                 code.push_back(static_cast<uint8_t>(0x5f + n));
                 for (uint8_t i = 0; i < n; ++i) code.push_back(static_cast<uint8_t>(next()));
             } else if (r < 55) { // call the helper contract
-                const Bytes call = hex("60205f60205f5f60dd5af1");
+                ++coverage[3];
+                const Bytes call = hex("6020600060206000600060dd5af1");
                 code.insert(code.end(), call.begin(), call.end());
             } else if (r < 75) { // an idiom the Tier 1 analyzer fuses into one superinstruction
+                ++coverage[4];
                 static const char* idioms[] = {
                     "8110",         // DUP2 LT
                     "8152",         // DUP2 MSTORE
@@ -378,6 +395,7 @@ TEST_CASE(evm_tiers_agree_on_random_programs) {
                     code.push_back(0x57);
                 }
             } else if (r < 78) { // selector dispatch: DUP1 PUSH <cmp> PUSH target JUMPI
+                ++coverage[5];
                 code.push_back(0x80);
                 code.push_back(0x60);
                 code.push_back(static_cast<uint8_t>(next() % 4));
@@ -385,22 +403,24 @@ TEST_CASE(evm_tiers_agree_on_random_programs) {
                 code.push_back(0x60);
                 code.push_back(static_cast<uint8_t>(next() % (len + 4)));
                 code.push_back(0x57);
-            } else if (r < 56) {
+            } else if (r < 80) {
+                ++coverage[6];
                 code.push_back(static_cast<uint8_t>(next())); // anything, including undefined opcodes
             } else {
+                ++coverage[7];
                 code.push_back(common[next() % sizeof common]);
             }
         }
         // Epilogue: make the final stack observable by storing its top two items.
-        if (iter % 2 == 0) {
-            const Bytes tail = hex("5b" "5f55" "600155" "00");
+        if ((iter / 6) % 2 == 0) {
+            const Bytes tail = epilogue(fork);
             code.insert(code.end(), tail.begin(), tail.end());
         }
-        const Fork fork = forks[iter % 6];
         Bytes calldata(next() % 70, 0);
         for (auto& b : calldata) b = static_cast<uint8_t>(next());
         (void)run(fork, code, calldata, 60000 + next() % 100000, callee);
     }
+    for (unsigned count : coverage) CHECK(count > 0);
 }
 
 TEST_CASE(evm_thread_stack_isolates_reentrant_roots) {

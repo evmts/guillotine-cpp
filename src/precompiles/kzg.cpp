@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 
 #include "precompiles/precompiles_internal.hpp"
 
@@ -33,22 +34,19 @@ constexpr int kKzgOk = 0; // C_KZG_OK
 // sizeof(KZGSettings) is 80 bytes in c-kzg 2.x; 1 KiB leaves ample room for layout changes.
 alignas(64) unsigned char g_settings[1024];
 
-const void* settings() noexcept {
+const void* settings() {
     static std::once_flag once;
-    static bool loaded = false;
     std::call_once(once, [] {
         const char* path = std::getenv("GUILLOTINE_KZG_TRUSTED_SETUP");
         if (!path || !*path) path = "/opt/evm-deps/trusted_setup.txt";
         FILE* f = std::fopen(path, "r");
-        if (!f) {
-            std::fprintf(stderr, "guillotine: cannot open KZG trusted setup %s\n", path);
-            return;
-        }
-        loaded = load_trusted_setup_file(g_settings, f, 0) == kKzgOk;
+        // If the initializer throws, call_once allows a later call to retry.
+        if (!f) throw std::runtime_error("cannot open KZG trusted setup");
+        const int status = load_trusted_setup_file(g_settings, f, 0);
         std::fclose(f);
-        if (!loaded) std::fprintf(stderr, "guillotine: failed to load KZG trusted setup %s\n", path);
+        if (status != kKzgOk) throw std::runtime_error("cannot load KZG trusted setup");
     });
-    return loaded ? g_settings : nullptr;
+    return g_settings;
 }
 
 // FIELD_ELEMENTS_PER_BLOB (4096) and BLS_MODULUS as two 32-byte big-endian words.
@@ -59,7 +57,7 @@ constexpr uint8_t kReturn[64] = {
 
 } // namespace
 
-bool run_point_evaluation(Bytes in, Out& out) noexcept {
+bool run_point_evaluation(Bytes in, Out& out) {
     const uint8_t* p = in.data();
     GcppKzgBytes32 z, y;
     GcppKzgBytes48 commitment, proof;
@@ -75,7 +73,6 @@ bool run_point_evaluation(Bytes in, Out& out) noexcept {
     if (std::memcmp(vh, p, 32) != 0) return false;
 
     const void* s = settings();
-    if (!s) return false;
     bool ok = false;
     if (verify_kzg_proof(&ok, &commitment, &z, &y, &proof, s) != kKzgOk || !ok) return false;
     out.assign(kReturn, kReturn + 64);

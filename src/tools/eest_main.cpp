@@ -25,6 +25,8 @@
 #include "state/state.hpp"
 #include "trie/mpt.hpp"
 #include "trie/rlp.hpp"
+#include "tools/blob_fee.hpp"
+#include "tools/input.hpp"
 
 using namespace guillotine;
 
@@ -66,63 +68,7 @@ std::optional<Fork> parse_fork(std::string_view s) {
     return std::nullopt;
 }
 
-std::string_view str(yyjson_val* v) {
-    if (v == nullptr || !yyjson_is_str(v)) return {};
-    return {yyjson_get_str(v), yyjson_get_len(v)};
-}
-
-u256 word(yyjson_val* v) {
-    u256 out;
-    if (v == nullptr) return out;
-    if (yyjson_is_str(v)) {
-        if (!parse_hex_u256(str(v), out)) return u256{~0ULL, ~0ULL, ~0ULL, ~0ULL};
-        return out;
-    }
-    return u256{yyjson_get_uint(v)};
-}
-
-// Parses a hex quantity that may be wider than 256 bits; false when it does not fit.
-bool word_checked(yyjson_val* v, u256& out) {
-    if (v == nullptr) {
-        out = u256{};
-        return true;
-    }
-    if (!yyjson_is_str(v)) {
-        out = u256{yyjson_get_uint(v)};
-        return true;
-    }
-    return parse_hex_u256(str(v), out);
-}
-
-Address address(yyjson_val* v) {
-    Address a;
-    parse_hex_address(str(v), a);
-    return a;
-}
-
-Bytes bytes(yyjson_val* v) {
-    Bytes b;
-    parse_hex(str(v), b);
-    return b;
-}
-
-Hash256 hash(yyjson_val* v) {
-    Hash256 h;
-    const Bytes b = bytes(v);
-    if (b.size() == 32) std::memcpy(h.b, b.data(), 32);
-    return h;
-}
-
-// EIP-4844 fake_exponential(1, excess, fraction).
-u256 blob_base_fee(const u256& excess, const u256& fraction) {
-    u256 output;
-    u256 accum = fraction; // factor (1) * denominator
-    for (uint64_t i = 1; !accum.is_zero() && i < 100000; ++i) {
-        output = add(output, accum);
-        accum = div(mul(accum, excess), mul(fraction, u256{i}));
-    }
-    return div(output, fraction);
-}
+using namespace guillotine::input;
 
 // ------------------------------------------------------------------ txbytes signature checks
 
@@ -149,18 +95,20 @@ bool rlp_next(const uint8_t*& p, const uint8_t* end, RlpItem& out) {
         len = b - base;
     } else {
         const size_t n = b - base - 55;
-        if (n > 8 || static_cast<size_t>(end - p) < 1 + n) return false;
+        if (n > sizeof(size_t) || static_cast<size_t>(end - p) < 1 + n || p[1] == 0) return false;
         for (size_t i = 0; i < n; ++i) len = (len << 8) | p[1 + i];
+        if (len < 56) return false;
         header = 1 + n;
     }
     if (len > static_cast<size_t>(end - p) - header) return false;
+    if (!is_list && len == 1 && p[header] < 0x80) return false;
     out = {is_list, p + header, len, p, header + len};
     p += header + len;
     return true;
 }
 
 bool rlp_uint(const RlpItem& it, u256& out) {
-    if (it.is_list || it.len > 32) return false;
+    if (it.is_list || it.len > 32 || (it.len && it.data[0] == 0)) return false;
     out = u256::from_be_partial(it.data, it.len);
     return true;
 }
@@ -168,25 +116,74 @@ bool rlp_uint(const RlpItem& it, u256& out) {
 const u256 kSecpN{0xBFD25E8CD0364141ULL, 0xBAAEDCE6AF48A03BULL, 0xFFFFFFFFFFFFFFFEULL, 0xFFFFFFFFFFFFFFFFULL};
 const u256 kSecpHalfN{0xDFE92F46681B20A0ULL, 0x5D576E7357A4501DULL, 0xFFFFFFFFFFFFFFFFULL, 0x7FFFFFFFFFFFFFFFULL};
 
-// Checks the signature fields and chain id of a serialized transaction. `type` receives
-// the transaction type byte. False when the signature or chain id is invalid at `fork`.
-TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int& type, Address& sender) {
-    type = 0;
-    if (raw.empty()) return TxError::None;
+// Re-encode all selected fields, including nested lists. Byte equality checks
+// both the values and canonical RLP, without maintaining a second tx decoder.
+Bytes unsigned_fields(const Transaction& tx, const u256& chain_id) {
+    Bytes out;
+    if (tx.type != TxType::Legacy) rlp::encode_uint(out, chain_id);
+    rlp::encode_uint(out, tx.nonce);
+    if (tx.type >= TxType::DynamicFee) {
+        rlp::encode_uint(out, tx.max_priority_fee);
+        rlp::encode_uint(out, tx.max_fee);
+    } else rlp::encode_uint(out, tx.gas_price);
+    rlp::encode_uint(out, tx.gas_limit);
+    if (tx.to) rlp::encode_bytes(out, tx.to->b, 20);
+    else rlp::encode_bytes(out, ByteView{});
+    rlp::encode_uint(out, tx.value);
+    rlp::encode_bytes(out, tx.data);
+    if (tx.type != TxType::Legacy) {
+        Bytes entries;
+        for (const auto& entry : tx.access_list) {
+            Bytes fields, keys;
+            rlp::encode_bytes(fields, entry.address.b, 20);
+            for (const auto& key : entry.keys) rlp::encode_bytes(keys, Hash256::from_word(key).b, 32);
+            rlp::encode_list(fields, keys);
+            rlp::encode_list(entries, fields);
+        }
+        rlp::encode_list(out, entries);
+    }
+    if (tx.type == TxType::Blob) {
+        rlp::encode_uint(out, tx.max_fee_per_blob_gas);
+        Bytes hashes;
+        for (const auto& h : tx.blob_hashes) rlp::encode_bytes(hashes, h.b, 32);
+        rlp::encode_list(out, hashes);
+    }
+    if (tx.type == TxType::SetCode) {
+        Bytes list;
+        for (const auto& auth : tx.authorizations) {
+            Bytes fields;
+            rlp::encode_uint(fields, auth.chain_id);
+            rlp::encode_bytes(fields, auth.address.b, 20);
+            rlp::encode_uint(fields, auth.nonce);
+            rlp::encode_uint(fields, auth.y_parity);
+            rlp::encode_uint(fields, auth.r);
+            rlp::encode_uint(fields, auth.s);
+            rlp::encode_list(list, fields);
+        }
+        rlp::encode_list(out, list);
+    }
+    return out;
+}
+
+TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, Transaction& tx, bool has_sender) {
+    int type = 0;
+    if (raw.empty()) invalid("txbytes", "empty envelope");
     const uint8_t* p = raw.data();
     const uint8_t* end = p + raw.size();
     if (*p < 0x80) {
+        if (*p == 0 || *p > 4) invalid("txbytes", "unsupported type prefix");
         type = *p;
         ++p;
     }
+    if (type != static_cast<int>(tx.type)) invalid("txbytes", "type differs from transaction");
     RlpItem list;
-    if (!rlp_next(p, end, list) || !list.is_list || p != end) return TxError::InvalidSignature;
+    if (!rlp_next(p, end, list) || !list.is_list || p != end) invalid("txbytes", "invalid RLP envelope");
     std::vector<RlpItem> items;
     const uint8_t* q = list.data;
     const uint8_t* qend = list.data + list.len;
     while (q < qend) {
         RlpItem it;
-        if (!rlp_next(q, qend, it)) return TxError::InvalidSignature;
+        if (!rlp_next(q, qend, it)) invalid("txbytes", "noncanonical RLP field");
         items.push_back(it);
     }
     size_t sig = 0;
@@ -198,15 +195,21 @@ TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int&
     case 4: sig = 10; break;
     default: return TxError::TypeNotSupported;
     }
-    if (items.size() != sig + 3) return TxError::InvalidSignature;
+    if (items.size() != sig + 3) invalid("txbytes", "wrong field count");
+    u256 cid;
+    if (type && !rlp_uint(items[0], cid)) invalid("txbytes", "invalid chain id");
+    Bytes payload = unsigned_fields(tx, cid);
+    if (!std::equal(payload.begin(), payload.end(), list.data, items[sig].raw))
+        invalid("txbytes", "signed fields differ from transaction or are noncanonical");
     u256 v, r, s;
+    for (size_t i = sig; i < items.size(); ++i)
+        if (items[i].is_list || (items[i].len && !items[i].data[0]))
+            invalid("txbytes", "noncanonical signature integer");
     if (!rlp_uint(items[sig], v) || !rlp_uint(items[sig + 1], r) || !rlp_uint(items[sig + 2], s)) return TxError::InvalidSignature;
     if (r.is_zero() || s.is_zero() || !lt(r, kSecpN)) return TxError::InvalidSignature;
     if (fork >= Fork::Homestead ? gt(s, kSecpHalfN) : !lt(s, kSecpN)) return TxError::InvalidSignature;
 
     // The signed payload: the fields before the signature, plus (chain_id, 0, 0) under EIP-155.
-    Bytes payload;
-    for (size_t i = 0; i < sig; ++i) payload.insert(payload.end(), items[i].raw, items[i].raw + items[i].raw_len);
     uint64_t parity;
     if (type == 0) {
         if (v == u256{27} || v == u256{28}) {
@@ -216,7 +219,9 @@ TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int&
             // EIP-155: v = 35 + 2 * chain_id + parity
             if (lt(v, u256{35})) return TxError::InvalidSignature;
             const u256 rest = sub(v, u256{35});
-            if (!(shr_small(rest, 1) == chain_id)) return TxError::ChainIdMismatch;
+            const auto signed_id = shr_small(rest, 1);
+            if (tx.chain_id && *tx.chain_id != signed_id) invalid("txbytes", "chain id differs from transaction");
+            if (signed_id != chain_id) return TxError::ChainIdMismatch;
             parity = rest.w[0] & 1;
             rlp::encode_uint(payload, chain_id);
             payload.push_back(0x80);
@@ -224,8 +229,8 @@ TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int&
         }
     } else {
         if (!v.fits_u64() || v.w[0] > 1) return TxError::InvalidSignature;
-        u256 cid;
-        if (!rlp_uint(items[0], cid) || !(cid == chain_id)) return TxError::ChainIdMismatch;
+        if (tx.chain_id && *tx.chain_id != cid) invalid("txbytes", "chain id differs from transaction");
+        if (cid != chain_id) return TxError::ChainIdMismatch;
         parity = v.w[0];
     }
     Bytes signing;
@@ -243,7 +248,10 @@ TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, int&
     Bytes recovered;
     const auto pr = precompiles::execute(Fork::Frontier, ecrecover.b, ByteView(input, 128), 3000, recovered);
     if (!pr.ok || recovered.size() != 32) return TxError::InvalidSignature;
+    Address sender;
     std::memcpy(sender.b, recovered.data() + 12, sizeof sender.b);
+    if (has_sender && sender != tx.sender) invalid("txbytes", "recovered sender differs from transaction");
+    tx.sender = sender;
     return TxError::None;
 }
 
@@ -266,7 +274,7 @@ std::string dump_diff(const State& st, yyjson_val* expected) {
     char line[512];
     while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
         yyjson_val* acc = yyjson_obj_iter_get_val(key);
-        const Address a = address(key);
+        const Address a = address(key, "state account");
         seen.push_back(a);
         const Account* mine = st.find(a);
         const std::string name = to_hex(a.b, 20);
@@ -274,20 +282,20 @@ std::string dump_diff(const State& st, yyjson_val* expected) {
             out += "    missing account " + name + "\n";
             continue;
         }
-        const u256 bal = word(yyjson_obj_get(acc, "balance"));
+        const u256 bal = word(yyjson_obj_get(acc, "balance"), "balance");
         if (!(bal == mine->balance)) {
             uint8_t e[32], g[32];
             bal.to_be(e);
             mine->balance.to_be(g);
             out += "    " + name + " balance expected=" + to_hex(e, 32) + " got=" + to_hex(g, 32) + "\n";
         }
-        const u256 nonce = word(yyjson_obj_get(acc, "nonce"));
+        const u256 nonce = word(yyjson_obj_get(acc, "nonce"), "nonce");
         if (!(nonce == u256{mine->nonce})) {
             std::snprintf(line, sizeof line, "    %s nonce expected=%llu got=%llu\n", name.c_str(),
                           static_cast<unsigned long long>(nonce.w[0]), static_cast<unsigned long long>(mine->nonce));
             out += line;
         }
-        const Bytes code = bytes(yyjson_obj_get(acc, "code"));
+        const Bytes code = bytes(yyjson_obj_get(acc, "code"), "code");
         const bool same_code = code.size() == mine->code.size() &&
                                (code.empty() || std::memcmp(code.data(), mine->code->bytes, code.size()) == 0);
         if (!same_code) {
@@ -302,8 +310,8 @@ std::string dump_diff(const State& st, yyjson_val* expected) {
             yyjson_obj_iter_init(storage, &sit);
             yyjson_val* sk;
             while ((sk = yyjson_obj_iter_next(&sit)) != nullptr) {
-                const u256 k = word(sk);
-                const u256 v = word(yyjson_obj_iter_get_val(sk));
+                const u256 k = word(sk, "storage key");
+                const u256 v = word(yyjson_obj_iter_get_val(sk), "storage value");
                 keys.push_back(k);
                 const u256 got = st.get_storage(a, k);
                 if (!(got == v)) {
@@ -334,7 +342,7 @@ std::string dump_diff(const State& st, yyjson_val* expected) {
 }
 
 // EEST can list several admissible errors separated by '|'.
-bool exception_matches(std::string_view expected, TxError error, const Transaction& tx, const State& st) {
+bool exception_matches(std::string_view expected, TxError error, const Transaction& tx, const State& st, uint32_t blob_limit) {
     if (error == TxError::None) return expected.empty();
     std::string_view code;
     switch (error) {
@@ -359,13 +367,16 @@ bool exception_matches(std::string_view expected, TxError error, const Transacti
     case TxError::InitcodeTooLarge: code = "INITCODE_SIZE_EXCEEDED"; break;
     case TxError::BlobCreate: code = "TYPE_3_TX_CONTRACT_CREATION"; break;
     case TxError::BlobEmpty: code = "TYPE_3_TX_ZERO_BLOBS"; break;
-    case TxError::BlobTooMany: code = tx.blob_hashes.size() > tx.max_blobs_per_block
+    case TxError::BlobTooMany: code = tx.blob_hashes.size() > blob_limit
         ? "TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED" : "TYPE_3_TX_BLOB_COUNT_EXCEEDED"; break;
     case TxError::BlobBadVersion: code = "TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH"; break;
     case TxError::BlobFeeCapTooLow: code = "INSUFFICIENT_MAX_FEE_PER_BLOB_GAS"; break;
     case TxError::SetCodeCreate: code = "TYPE_4_TX_CONTRACT_CREATION"; break;
     case TxError::SetCodeEmpty: code = "TYPE_4_EMPTY_AUTHORIZATION_LIST"; break;
+    case TxError::InvalidFields:
+    case TxError::AuthorizationOverflow: return false;
     case TxError::TypeNotSupported: {
+        if (tx.type > TxType::SetCode) return false;
         constexpr std::string_view types[] = {"", "TYPE_1_TX_PRE_FORK", "TYPE_2_TX_PRE_FORK",
                                               "TYPE_3_TX_PRE_FORK", "TYPE_4_TX_PRE_FORK"};
         code = types[static_cast<unsigned>(tx.type)];
@@ -399,7 +410,7 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
     yyjson_obj_iter_init(post, &fork_it);
     yyjson_val* fork_key;
     while ((fork_key = yyjson_obj_iter_next(&fork_it)) != nullptr) {
-        const std::string_view fork_str = str(fork_key);
+        const std::string_view fork_str = str(fork_key, "post fork");
         const auto fork_opt = parse_fork(fork_str);
         if (fork_str == "Amsterdam") continue; // v21.0.3 also includes post-Osaka vectors.
         if (!fork_opt) {
@@ -416,12 +427,12 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
             ++g_failed;
             report_failure("FAIL " + path + ": empty post cases\n");
         }
-        for (size_t ci = 0; ci < case_count; ++ci) {
+        const auto run_case = [&](size_t ci) {
             yyjson_val* c = yyjson_arr_get(cases, ci);
             yyjson_val* indexes = yyjson_obj_get(c, "indexes");
-            const size_t di = yyjson_get_uint(yyjson_obj_get(indexes, "data"));
-            const size_t gi = yyjson_get_uint(yyjson_obj_get(indexes, "gas"));
-            const size_t vi = yyjson_get_uint(yyjson_obj_get(indexes, "value"));
+            const size_t di = index_of(indexes, "data");
+            const size_t gi = index_of(indexes, "gas");
+            const size_t vi = index_of(indexes, "value");
 
             // ---- pre-state
             State st;
@@ -431,16 +442,17 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
                 yyjson_val* key;
                 while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
                     yyjson_val* acc = yyjson_obj_iter_get_val(key);
-                    const Bytes code = bytes(yyjson_obj_get(acc, "code"));
-                    Account& a = st.create_genesis_account(address(key), word(yyjson_obj_get(acc, "nonce")).w[0],
-                                                           word(yyjson_obj_get(acc, "balance")), code);
+                    const Bytes code = bytes(yyjson_obj_get(acc, "code"), "code");
+                    Account& a = st.create_genesis_account(address(key, "pre account"), number(yyjson_obj_get(acc, "nonce"), "nonce"),
+                                                           word(yyjson_obj_get(acc, "balance"), "balance"), code);
                     yyjson_val* storage = yyjson_obj_get(acc, "storage");
-                    if (storage != nullptr && yyjson_is_obj(storage)) {
+                    if (storage && !yyjson_is_obj(storage)) invalid("storage", "expected object");
+                    if (storage) {
                         yyjson_obj_iter sit;
                         yyjson_obj_iter_init(storage, &sit);
                         yyjson_val* sk;
                         while ((sk = yyjson_obj_iter_next(&sit)) != nullptr)
-                            st.set_genesis_storage(a, word(sk), word(yyjson_obj_iter_get_val(sk)));
+                            st.set_genesis_storage(a, word(sk, "storage key"), word(yyjson_obj_iter_get_val(sk), "storage value"));
                     }
                 }
             }
@@ -450,97 +462,114 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
             evm.enable_tier1 = !g_opts.tier0_only;
             evm.eager_tier1 = g_opts.tier1_eager;
             evm.enable_fusion = !g_opts.no_fusion;
-            evm.block.coinbase = address(yyjson_obj_get(env, "currentCoinbase"));
-            evm.block.number = word(yyjson_obj_get(env, "currentNumber")).w[0];
-            evm.block.timestamp = word(yyjson_obj_get(env, "currentTimestamp")).w[0];
-            const u256 gas_limit = word(yyjson_obj_get(env, "currentGasLimit"));
-            evm.block.gas_limit = gas_limit.fits_u64() ? gas_limit.w[0] : UINT64_MAX;
-            if (fork >= Fork::Paris) evm.block.prevrandao = word(yyjson_obj_get(env, "currentRandom"));
-            else evm.block.prevrandao = word(yyjson_obj_get(env, "currentDifficulty"));
-            if (fork >= Fork::London) evm.block.base_fee = word(yyjson_obj_get(env, "currentBaseFee"));
-            evm.block.chain_id = config != nullptr && yyjson_obj_get(config, "chainid") != nullptr
-                                     ? word(yyjson_obj_get(config, "chainid"))
-                                     : u256{1};
-
-            uint32_t max_blobs = fork >= Fork::Prague ? 9 : 6;
+            evm.block.coinbase = address(yyjson_obj_get(env, "currentCoinbase"), "currentCoinbase");
+            evm.block.number = number(yyjson_obj_get(env, "currentNumber"), "currentNumber");
+            evm.block.timestamp = number(yyjson_obj_get(env, "currentTimestamp"), "currentTimestamp");
+            evm.block.gas_limit = number(yyjson_obj_get(env, "currentGasLimit"), "currentGasLimit");
+            if (fork >= Fork::Paris) evm.block.prevrandao = word(yyjson_obj_get(env, "currentRandom"), "currentRandom");
+            else evm.block.prevrandao = word(yyjson_obj_get(env, "currentDifficulty"), "currentDifficulty");
+            if (fork >= Fork::London) evm.block.base_fee = word(yyjson_obj_get(env, "currentBaseFee"), "currentBaseFee");
+            if (config && !yyjson_is_obj(config)) invalid("config", "expected object");
+            if (auto* id = yyjson_obj_get(config, "chainid")) evm.block.chain_id = word(id, "chainid");
             if (fork >= Fork::Cancun) {
                 u256 fraction{fork >= Fork::Prague ? 5007716ULL : 3338477ULL};
                 if (config != nullptr) {
                     yyjson_val* sched = yyjson_obj_get(config, "blobSchedule");
+                    if (sched && !yyjson_is_obj(sched)) invalid("blobSchedule", "expected object");
                     yyjson_val* entry = sched ? yyjson_obj_getn(sched, fork_str.data(), fork_str.size()) : nullptr;
                     if (entry != nullptr) {
-                        if (yyjson_val* f = yyjson_obj_get(entry, "baseFeeUpdateFraction")) fraction = word(f);
-                        if (yyjson_val* m = yyjson_obj_get(entry, "max")) max_blobs = static_cast<uint32_t>(word(m).w[0]);
+                        if (!yyjson_is_obj(entry)) invalid("blobSchedule entry", "expected object");
+                        if (yyjson_val* f = yyjson_obj_get(entry, "baseFeeUpdateFraction")) fraction = word(f, "baseFeeUpdateFraction");
+                        if (yyjson_val* m = yyjson_obj_get(entry, "max")) {
+                            const auto limit = number(m, "blobSchedule.max");
+                            if (limit > UINT32_MAX) invalid("blobSchedule.max", "expected uint32");
+                            evm.block.max_blobs_per_block = static_cast<uint32_t>(limit);
+                        }
                     }
                 }
-                evm.block.blob_base_fee = blob_base_fee(word(yyjson_obj_get(env, "currentExcessBlobGas")), fraction);
+                evm.block.blob_base_fee = blob_base_fee(word(yyjson_obj_get(env, "currentExcessBlobGas"), "currentExcessBlobGas"), fraction);
             }
 
             // ---- transaction
             Transaction tx;
-            tx.sender = address(yyjson_obj_get(txj, "sender"));
-            const std::string_view to = str(yyjson_obj_get(txj, "to"));
-            if (!to.empty() && to != "0x") tx.to = address(yyjson_obj_get(txj, "to"));
-            tx.data = bytes(yyjson_arr_get(yyjson_obj_get(txj, "data"), di));
-            const u256 tx_gas = word(yyjson_arr_get(yyjson_obj_get(txj, "gasLimit"), gi));
-            tx.gas_limit = tx_gas.fits_u64() ? tx_gas.w[0] : UINT64_MAX;
-            tx.value = word(yyjson_arr_get(yyjson_obj_get(txj, "value"), vi));
-            const u256 nonce = word(yyjson_obj_get(txj, "nonce"));
-            tx.nonce = nonce.fits_u64() ? nonce.w[0] : UINT64_MAX;
-            tx.max_blobs_per_block = max_blobs;
-            if (yyjson_val* v = yyjson_obj_get(txj, "gasPrice")) tx.gas_price = word(v);
-            if (yyjson_val* v = yyjson_obj_get(txj, "maxFeePerGas")) {
+            auto* sender = yyjson_obj_get(txj, "sender");
+            if (sender) tx.sender = address(sender, "sender");
+            auto* destination = yyjson_obj_get(txj, "to");
+            if (!yyjson_is_null(destination) && !strip_0x(str(destination, "to")).empty())
+                tx.to = address(destination, "to");
+            tx.data = bytes(element(yyjson_obj_get(txj, "data"), di, "data"), "data");
+            tx.gas_limit = number(element(yyjson_obj_get(txj, "gasLimit"), gi, "gasLimit"), "gasLimit");
+            tx.value = word(element(yyjson_obj_get(txj, "value"), vi, "value"), "value");
+            tx.nonce = number(yyjson_obj_get(txj, "nonce"), "nonce");
+            if (auto* v = yyjson_obj_get(txj, "chainId")) tx.chain_id = word(v, "chainId");
+            if (auto* v = yyjson_obj_get(txj, "maxFeePerGas")) {
+                if (yyjson_obj_get(txj, "gasPrice")) invalid("gasPrice", "conflicting fee fields");
                 tx.type = TxType::DynamicFee;
-                tx.max_fee = word(v);
-                tx.max_priority_fee = word(yyjson_obj_get(txj, "maxPriorityFeePerGas"));
+                tx.max_fee = word(v, "maxFeePerGas");
+                tx.max_priority_fee = word(yyjson_obj_get(txj, "maxPriorityFeePerGas"), "maxPriorityFeePerGas");
+            } else {
+                if (yyjson_obj_get(txj, "maxPriorityFeePerGas")) invalid("maxFeePerGas", "missing fee cap");
+                tx.gas_price = word(yyjson_obj_get(txj, "gasPrice"), "gasPrice");
             }
             if (yyjson_val* lists = yyjson_obj_get(txj, "accessLists")) {
-                yyjson_val* list = yyjson_arr_get(lists, di);
-                if (list != nullptr && yyjson_is_arr(list)) {
+                yyjson_val* list = element(lists, di, "accessLists");
+                if (!yyjson_is_null(list)) {
+                    array(list, "accessLists entry");
                     if (tx.type == TxType::Legacy) tx.type = TxType::AccessList;
                     const size_t n = yyjson_arr_size(list);
                     for (size_t i = 0; i < n; ++i) {
                         yyjson_val* e = yyjson_arr_get(list, i);
                         AccessListEntry entry;
-                        entry.address = address(yyjson_obj_get(e, "address"));
-                        yyjson_val* keys = yyjson_obj_get(e, "storageKeys");
+                        entry.address = address(yyjson_obj_get(e, "address"), "address");
+                        yyjson_val* keys = array(yyjson_obj_get(e, "storageKeys"), "storageKeys");
                         const size_t kn = yyjson_arr_size(keys);
-                        for (size_t k = 0; k < kn; ++k) entry.keys.push_back(word(yyjson_arr_get(keys, k)));
+                        for (size_t k = 0; k < kn; ++k) entry.keys.push_back(word(yyjson_arr_get(keys, k), "storageKeys"));
                         tx.access_list.push_back(std::move(entry));
                     }
                 }
             }
             if (yyjson_val* hashes = yyjson_obj_get(txj, "blobVersionedHashes")) {
+                if (tx.type != TxType::DynamicFee) invalid("blobVersionedHashes", "missing dynamic fees");
+                array(hashes, "blobVersionedHashes");
                 tx.type = TxType::Blob;
                 const size_t n = yyjson_arr_size(hashes);
-                for (size_t i = 0; i < n; ++i) tx.blob_hashes.push_back(hash(yyjson_arr_get(hashes, i)));
-                tx.max_fee_per_blob_gas = word(yyjson_obj_get(txj, "maxFeePerBlobGas"));
+                for (size_t i = 0; i < n; ++i) tx.blob_hashes.push_back(hash(yyjson_arr_get(hashes, i), "blobVersionedHashes"));
+                tx.max_fee_per_blob_gas = word(yyjson_obj_get(txj, "maxFeePerBlobGas"), "maxFeePerBlobGas");
             }
+            if (tx.type != TxType::Blob && yyjson_obj_get(txj, "maxFeePerBlobGas"))
+                invalid("maxFeePerBlobGas", "missing blobVersionedHashes");
             if (yyjson_val* auths = yyjson_obj_get(txj, "authorizationList")) {
+                if (tx.type != TxType::DynamicFee) invalid("authorizationList", "incompatible fields");
+                array(auths, "authorizationList");
                 tx.type = TxType::SetCode;
                 const size_t n = yyjson_arr_size(auths);
                 for (size_t i = 0; i < n; ++i) {
                     yyjson_val* a = yyjson_arr_get(auths, i);
                     Authorization auth;
-                    // Out-of-range fields make the tuple invalid, not the transaction; mark
-                    // them with values the authorization checks reject.
-                    bool ok = word_checked(yyjson_obj_get(a, "chainId"), auth.chain_id);
-                    auth.address = address(yyjson_obj_get(a, "address"));
-                    ok = word_checked(yyjson_obj_get(a, "nonce"), auth.nonce) && ok;
-                    yyjson_val* yp = yyjson_obj_get(a, "yParity");
-                    if (yp == nullptr) yp = yyjson_obj_get(a, "v");
-                    ok = word_checked(yp, auth.y_parity) && ok;
-                    ok = word_checked(yyjson_obj_get(a, "r"), auth.r) && ok;
-                    ok = word_checked(yyjson_obj_get(a, "s"), auth.s) && ok;
-                    if (!ok) auth.y_parity = u256{2};
+                    auth.chain_id = word(yyjson_obj_get(a, "chainId"), "authorization.chainId");
+                    auth.address = address(yyjson_obj_get(a, "address"), "authorization.address");
+                    auth.nonce = word(yyjson_obj_get(a, "nonce"), "authorization.nonce");
+                    auto* yp = yyjson_obj_get(a, "yParity");
+                    if (!yp) yp = yyjson_obj_get(a, "v");
+                    auth.y_parity = word(yp, "authorization.yParity");
+                    auth.r = word(yyjson_obj_get(a, "r"), "authorization.r");
+                    auth.s = word(yyjson_obj_get(a, "s"), "authorization.s");
                     tx.authorizations.push_back(auth);
                 }
             }
 
-            int raw_type = 0;
-            const Bytes raw = bytes(yyjson_obj_get(c, "txbytes"));
-            const TxError decoding = validate_txbytes(raw, fork, evm.block.chain_id, raw_type, tx.sender);
-            if (!raw.empty() && raw_type >= 0 && raw_type <= 4) tx.type = static_cast<TxType>(raw_type);
+            if (auto* type = yyjson_obj_get(txj, "type")) {
+                if (number(type, "type") != static_cast<uint8_t>(tx.type))
+                    invalid("type", "incompatible transaction fields");
+            }
+            TxError decoding = TxError::None;
+            if (auto* raw = yyjson_obj_get(c, "txbytes"))
+                decoding = validate_txbytes(bytes(raw, "txbytes"), fork, evm.block.chain_id, tx, sender != nullptr);
+            else if (!sender) invalid("sender", "required without txbytes");
+            const Hash256 want_root = hash(yyjson_obj_get(c, "hash"), "hash");
+            const Hash256 want_logs = hash(yyjson_obj_get(c, "logs"), "logs");
+            auto* exception = yyjson_obj_get(c, "expectException");
+            const auto expected = exception ? str(exception, "expectException") : std::string_view{};
 
             // ---- execute and compare
             TxResult r;
@@ -549,15 +578,12 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
 
             const Hash256 root = state_root(st);
             const Hash256 lhash = logs_hash(st);
-            const Hash256 want_root = hash(yyjson_obj_get(c, "hash"));
-            const Hash256 want_logs = hash(yyjson_obj_get(c, "logs"));
-            const auto expected = str(yyjson_obj_get(c, "expectException"));
-            const bool ok = root == want_root && lhash == want_logs && exception_matches(expected, r.error, tx, st);
+            const bool ok = root == want_root && lhash == want_logs &&
+                            exception_matches(expected, r.error, tx, st, evm.block.blob_limit(fork));
             if (ok) {
                 g_passed.fetch_add(1, std::memory_order_relaxed);
-                continue;
+                return;
             }
-            g_failed.fetch_add(1, std::memory_order_relaxed);
             std::string text;
             char line[1024];
             std::snprintf(line, sizeof line,
@@ -566,13 +592,21 @@ void run_test(const std::string& path, std::string_view name, yyjson_val* test) 
                           path.c_str(), static_cast<int>(name.size()), name.data(), static_cast<int>(fork_str.size()),
                           fork_str.data(), di, gi, vi, to_hex(want_root.b, 32).c_str(), to_hex(root.b, 32).c_str(),
                           lhash == want_logs ? "match" : "MISMATCH", tx_error_name(r.error),
-                          static_cast<int>(str(yyjson_obj_get(c, "expectException")).size()),
-                          str(yyjson_obj_get(c, "expectException")).data() ? str(yyjson_obj_get(c, "expectException")).data()
-                                                                           : "",
+                          static_cast<int>(expected.size()), expected.empty() ? "" : expected.data(),
                           status_name(r.status), static_cast<unsigned long long>(r.gas_used));
             text += line;
             if (g_opts.dump) text += dump_diff(st, yyjson_obj_get(c, "state"));
+            ++g_failed;
             report_failure(text);
+        };
+        for (size_t ci = 0; ci < case_count; ++ci) {
+            try {
+                run_case(ci);
+            } catch (const std::exception& e) {
+                ++g_failed;
+                report_failure("FAIL " + path + " " + std::string(name) + " " + std::string(fork_str) +
+                               " case " + std::to_string(ci) + ": " + e.what() + "\n");
+            }
         }
     }
 }
@@ -594,7 +628,7 @@ void run_file(const std::string& path) {
     yyjson_obj_iter_init(root, &it);
     yyjson_val* key;
     while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
-        const std::string_view name = str(key);
+        const std::string_view name = str(key, "test name");
         if (!g_opts.filter.empty() && path.find(g_opts.filter) == std::string::npos &&
             name.find(g_opts.filter) == std::string_view::npos)
             continue;

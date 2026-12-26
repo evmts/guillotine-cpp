@@ -71,7 +71,7 @@ struct Verifier {
 
 } // namespace
 
-void run_p256verify(Bytes in, Out& out) noexcept {
+void run_p256verify(Bytes in, Out& out) {
     if (in.size() != 160) return;
     const uint8_t* p = in.data();
     const uint8_t *h = p, *r = p + 32, *s = p + 64, *qx = p + 96, *qy = p + 128;
