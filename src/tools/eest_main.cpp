@@ -220,7 +220,10 @@ TxError validate_txbytes(const Bytes& raw, Fork fork, const u256& chain_id, Tran
             if (lt(v, u256{35})) return TxError::InvalidSignature;
             const u256 rest = sub(v, u256{35});
             const auto signed_id = shr_small(rest, 1);
-            if (tx.chain_id && *tx.chain_id != signed_id) invalid("txbytes", "chain id differs from transaction");
+            // Legacy transactions encode the signing chain only in v. The JSON
+            // chainId can name the block chain even when v signs for another.
+            if (tx.chain_id && *tx.chain_id != signed_id && *tx.chain_id != chain_id)
+                invalid("txbytes", "chain id differs from transaction");
             if (signed_id != chain_id) return TxError::ChainIdMismatch;
             parity = rest.w[0] & 1;
             rlp::encode_uint(payload, chain_id);

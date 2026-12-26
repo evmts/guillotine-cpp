@@ -107,10 +107,40 @@ function fixtureChecks() {
   delete signed.transaction.sender;
   signed.transaction.nonce = 1;
   const post = signed.post.Prague[0];
-  post.txbytes = '0xf83f018082520894' + to.slice(2) + '80801ba0' +
-    '73b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9aa6a5a75f01';
+  const fields = '018082520894' + to.slice(2) + '8080';
+  const rs = 'a073b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9aa6a5a75f01';
+  post.txbytes = '0xf83f' + fields + '1b' + rs;
   post.expectException = 'TransactionException.NONCE_MISMATCH_TOO_HIGH';
   assert.match(run(signed, true), /passed=1 failed=0 total=1/);
+
+  // EIP-155 v = 35 + 2 * (2^64 + 1) + parity. The signing chain and
+  // chain 1 share their low 64 bits. Only the full ID reaches the nonce check.
+  const wideId = '0x10000000000000001';
+  for (const v of ['89020000000000000025', '89020000000000000026']) {
+    const t = structuredClone(signed);
+    const c = t.post.Prague[0];
+    c.txbytes = '0xf848' + fields + v + rs;
+    t.transaction.chainId = 1;
+    c.expectException = 'TransactionException.INVALID_CHAINID';
+    assert.match(run(t, true), /passed=1 failed=0 total=1/);
+
+    // An unrelated JSON chainId is still a fixture error.
+    t.transaction.chainId = 2;
+    assert.match(run(t, false), /txbytes: chain id differs from transaction/);
+
+    t.config = {chainid: wideId};
+    t.transaction.chainId = wideId;
+    c.expectException = post.expectException;
+    assert.match(run(t, true), /passed=1 failed=0 total=1/);
+  }
+
+  // A typed transaction has an explicit chain field, which must match the JSON.
+  const typed = structuredClone(signed);
+  Object.assign(typed.transaction, {chainId: 1, accessLists: [[]]});
+  typed.post.Prague[0].txbytes = '0x01f84102' + fields + 'c080' + rs;
+  typed.post.Prague[0].expectException = 'TransactionException.INVALID_CHAINID';
+  assert.match(run(typed, false), /txbytes: chain id differs from transaction/);
+
   signed.transaction.value[0] = 1;
   assert.match(run(signed, false), /signed fields differ/);
 
