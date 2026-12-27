@@ -147,6 +147,26 @@ TEST_CASE(evm_arithmetic_opcodes) {
     }
 }
 
+TEST_CASE(evm_sstore_warms_only_the_written_slot) {
+    // Store 1 into slot 0, load slots 0 and 1, then return the sum.
+    // The first read is warm and the adjacent untouched slot is still cold.
+    const Bytes code = hex("60015f555f54600154015f5260205ff3");
+    constexpr uint64_t gas = 21000 + (3 + 2 + 22100) + (2 + 100) + (3 + 2100) + 3 + 13;
+    const Out exact = run(Fork::Cancun, code, {}, gas);
+    CHECK_EQ(exact.error, TxError::None);
+    CHECK_EQ(exact.status, Status::Success);
+    CHECK_EQ(exact.gas_used, gas);
+    CHECK(out_word(exact) == u256{1});
+    CHECK(exact.slot0 == u256{1});
+
+    const Out short_by_one = run(Fork::Cancun, code, {}, gas - 1);
+    CHECK_EQ(short_by_one.error, TxError::None);
+    CHECK_EQ(short_by_one.status, Status::OutOfGas);
+    CHECK_EQ(short_by_one.gas_used, gas - 1);
+    CHECK(short_by_one.output.empty());
+    CHECK(short_by_one.slot0.is_zero());
+}
+
 TEST_CASE(evm_storage_gas_and_refunds) {
     // PUSH1 1; PUSH0; SSTORE; PUSH0; SLOAD; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN
     const Out set = run(Fork::Cancun, hex("60015f555f545f5260205ff3"));
