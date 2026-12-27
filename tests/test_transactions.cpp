@@ -334,3 +334,41 @@ TEST_CASE(transaction_host_allocation_failure) {
     CHECK_EQ(vm.transact(transaction()).status, Status::Success);
     CHECK_EQ(st.get_storage(target, 0), u256{1});
 }
+
+TEST_CASE(transaction_fee_arithmetic_boundaries) {
+    const u256 max{~0ULL, ~0ULL, ~0ULL, ~0ULL};
+    State state;
+    state.create_genesis_account(sender, 7, max, {});
+    Evm vm(state, Fork::Cancun);
+    vm.block.gas_limit = 30000;
+    vm.block.blob_base_fee = 1;
+    const auto reject = [&](const Transaction& tx, TxError error) {
+        CHECK_EQ(vm.transact(tx).error, error);
+        CHECK_EQ(state.get(sender).nonce, 7u);
+        CHECK(state.get(sender).balance == max);
+        CHECK(!state.exists(target));
+    };
+
+    auto fee = transaction(TxType::DynamicFee);
+    fee.nonce = 7;
+    fee.gas_limit = 21000;
+    fee.max_fee = max;
+    reject(fee, TxError::GasPriceOverflow);
+
+    auto blob = blob_tx(1);
+    blob.nonce = 7;
+    blob.gas_limit = 21000;
+    // One blob costs 2^17 gas. At a cap of 2^238, adding 2^255 in value overflows.
+    blob.max_fee_per_blob_gas = u256{0, 0, 0, 1ULL << 46};
+    blob.value = u256{0, 0, 0, 1ULL << 63};
+    reject(blob, TxError::InsufficientFunds);
+
+    // One less fits exactly. Charge the actual blob base fee, not the cap.
+    blob.value = sub(blob.value, u256{1});
+    const auto result = vm.transact(blob);
+    CHECK_EQ(result.error, TxError::None);
+    CHECK_EQ(result.status, Status::Success);
+    CHECK_EQ(state.get(sender).nonce, 8u);
+    CHECK(state.get(target).balance == blob.value);
+    CHECK(state.get(sender).balance == sub(sub(max, blob.value), u256{131072}));
+}
