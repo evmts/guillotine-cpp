@@ -57,6 +57,7 @@ const char* tx_error_name(TxError e) noexcept {
     case TxError::InvalidFields: return "fields incompatible with transaction type";
     case TxError::AuthorizationOverflow: return "authorization field exceeds encoding width";
     case TxError::GasPriceOverflow: return "gas limit times price overflows";
+    case TxError::GasLimitUnsupported: return "execution gas exceeds the signed 64-bit range";
     }
     return "unknown";
 }
@@ -532,6 +533,10 @@ TxResult Evm::transact(const Transaction& tx) {
         if (add_overflow(max_cost, blob_cost, max_cost)) return invalid(TxError::InsufficientFunds);
     }
     if (lt(from ? from->balance : u256{}, max_cost)) return invalid(TxError::InsufficientFunds);
+
+    // Frames count gas in int64_t. Checked last so every protocol error keeps its precedence.
+    if (tx.gas_limit - ig.intrinsic > static_cast<uint64_t>(INT64_MAX))
+        return invalid(TxError::GasLimitUnsupported);
 
     // ---- execution
     ExecutionGuard guard{state};

@@ -73,7 +73,7 @@ struct Transaction {
     std::optional<Address> to; // empty: contract creation
     u256 value;
     Bytes data;
-    uint64_t gas_limit = 0;
+    uint64_t gas_limit = 0; // at most INT64_MAX may remain after intrinsic gas
     uint64_t nonce = 0;
     u256 gas_price;        // legacy and access-list transactions
     u256 max_fee;          // EIP-1559 fee cap
@@ -111,6 +111,7 @@ enum class TxError : uint8_t {
     GasPriceOverflow,
     InvalidFields,
     AuthorizationOverflow,
+    GasLimitUnsupported, // execution gas does not fit the interpreter's int64_t counter
 };
 
 const char* tx_error_name(TxError e) noexcept;

@@ -262,6 +262,9 @@ scripts/          Cloudflare runner, CI steps, parity and profiling tools
 - Crypto timings include validation, format conversion and the linked backend call. See [BENCHMARKS.md](BENCHMARKS.md).
 - Memory offsets above 2^32 are treated as out of gas: their expansion costs more gas than a
   transaction can carry.
+- Execution gas is a signed 64-bit counter. A transaction whose gas limit minus intrinsic gas
+  exceeds `INT64_MAX` returns `TxError::GasLimitUnsupported` without changing state. Use a gas
+  limit of at most `INT64_MAX` for "unlimited" simulations before Osaka.
 
 ## License
 

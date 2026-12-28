@@ -61,6 +61,10 @@ file(GLOB TEST_SOURCES CONFIGURE_DEPENDS tests/*.cpp)
 add_executable(guillotine_cpp_tests ${TEST_SOURCES})
 target_link_libraries(guillotine_cpp_tests PRIVATE guillotine_core)
 
+# Standalone regression check with its own main, outside the tests/*.cpp glob.
+add_executable(guillotine_cpp_gas_limit_test tests/regression/gas_limit_range.cpp)
+target_link_libraries(guillotine_cpp_gas_limit_test PRIVATE guillotine_core)
+
 add_executable(guillotine-cpp-eest src/tools/eest_main.cpp)
 target_include_directories(guillotine-cpp-eest SYSTEM PRIVATE ${EVM_DEPS}/include)
 target_link_libraries(guillotine-cpp-eest PRIVATE guillotine_core ${EVM_DEPS}/lib/libyyjson.a)
