@@ -1,0 +1,13 @@
+{
+  "README.md": [
+    "tests/test_blob_fee.cpp",
+    "tests/test_core.cpp",
+    "tests/test_evm.cpp",
+    "tests/test_hex.cpp",
+    "tests/test_main.cpp",
+    "tests/test_precompiles.cpp",
+    "tests/test_regions.cpp",
+    "tests/test_transactions.cpp",
+    "tests/test_uint256.cpp"
+  ]
+}

@@ -261,3 +261,15 @@ scripts/          Cloudflare runner, CI steps, parity and profiling tools
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Checking documented behavior
+
+The [region tests](tests/test_regions.cpp) exercise the execution policy across a callback and check that a static jump cannot land inside PUSH data. They also cover a truncated PUSH and a loop that switches tiers within a frame.
+
+Run the selected checks in a Cloudflare Container from the repository root.
+
+```sh
+./scripts/cf_run.sh 'cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build && ./build/guillotine_cpp_tests'
+```
+
+Update this page in the same change as a [linked test](.smithers/doc-tests.json). The [Smithers check](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md) on GitHub checks that dependency. Compilation and test execution stay in Cloudflare.
