@@ -26,6 +26,8 @@ const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'ut
 const sampling = quick
   ? ['--warmup', '2', '--min-samples', '3', '--max-samples', '5', '--target-ms', '50']
   : ['--warmup', '20', '--min-samples', '15', '--max-samples', '200', '--target-ms', '1500'];
+const minSamples = Number(sampling[sampling.indexOf('--min-samples') + 1]);
+const maxSamples = Number(sampling[sampling.indexOf('--max-samples') + 1]);
 
 function run(bin, engine, file, mode) {
   try {
@@ -35,7 +37,14 @@ function run(bin, engine, file, mode) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const line = out.trim().split('\n').pop();
-    return JSON.parse(line);
+    const row = JSON.parse(line);
+    if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('expected one measurement object');
+    const count = row.sample_count ?? row.samples;
+    if (!Number.isSafeInteger(count) || count < minSamples || count > maxSamples ||
+        ('samples' in row && row.samples !== count) || ('sample_count' in row && row.sample_count !== count)) {
+      return { ...row, status: 'invalid', reason: 'sample count outside requested bounds or inconsistent' };
+    }
+    return row;
   } catch (e) {
     return { status: 'crashed', reason: String(e.stderr || e.stdout || e.message).trim().slice(-300) };
   }
@@ -85,7 +94,7 @@ for (const w of manifest.workloads) {
       cpp_min_ns: cpp.min_ns ?? null, zig_min_ns: zig.min_ns ?? null,
       cpp_samples: cpp.samples ?? null, zig_samples: zig.sample_count ?? null,
     });
-    const ratio = cpp.median_ns && zig.median_ns ? (zig.median_ns / cpp.median_ns).toFixed(2) : '-';
+    const ratio = ok && cpp.median_ns && zig.median_ns ? (zig.median_ns / cpp.median_ns).toFixed(2) : '-';
     console.log(
       `${ok ? 'OK  ' : 'DIFF'} ${mode.padEnd(4)} ${w.name.padEnd(26)} gas zig=${zig.gas_used ?? '-'} cpp=${cpp.gas_used ?? '-'}` +
         ` median zig=${zig.median_ns ?? '-'}ns cpp=${cpp.median_ns ?? '-'}ns speedup=${ratio}x` +
@@ -98,6 +107,7 @@ for (const w of manifest.workloads) {
 const geomean = (xs) => (xs.length ? Math.exp(xs.reduce((a, x) => a + Math.log(x), 0) / xs.length) : NaN);
 for (const mode of modes) {
   const rs = rows.filter((r) => r.mode === mode && r.parity && r.cpp_median_ns > 0 && r.zig_median_ns > 0);
+  if (!rs.length || rs.length !== rows.filter(r => r.mode === mode).length) continue;
   const g = geomean(rs.map((r) => r.zig_median_ns / r.cpp_median_ns));
   const wins = rs.filter((r) => r.cpp_median_ns < r.zig_median_ns).length;
   console.log(`GEOMEAN ${mode}: guillotine-cpp is ${g.toFixed(3)}x the speed of Zig guillotine over ${rs.length} workloads (faster on ${wins})`);
@@ -123,14 +133,16 @@ if (mdPath) {
     lines.push(`### ${mode} mode`, '');
     lines.push('| Category | Workloads | guillotine-cpp faster on | Geomean speed vs Zig Guillotine |', '| --- | ---: | ---: | ---: |');
     const cats = [...new Set(rs.map((r) => r.category))];
-    for (const c of [...cats, null]) {
+    const categories = good.length && good.length === rs.length ? [...cats, null] : [];
+    if (!categories.length) lines.push('| **incomplete parity** | - | - | - |');
+    for (const c of categories) {
       const sel = good.filter((r) => c === null || r.category === c);
       const g = geomean(sel.map((r) => r.zig_median_ns / r.cpp_median_ns));
       lines.push(`| ${c ?? '**all**'} | ${sel.length} | ${sel.filter((r) => r.cpp_median_ns < r.zig_median_ns).length} | ${c === null ? '**' : ''}${g.toFixed(2)}x${c === null ? '**' : ''} |`);
     }
     lines.push('', '| Workload | Category | Fork | Gas used | Parity | Zig Guillotine | guillotine-cpp | Speed vs Zig |', '| --- | --- | --- | ---: | :---: | ---: | ---: | ---: |');
     for (const r of rs) {
-      const ratio = r.cpp_median_ns && r.zig_median_ns ? (r.zig_median_ns / r.cpp_median_ns).toFixed(2) + 'x' : '-';
+      const ratio = r.parity && r.cpp_median_ns && r.zig_median_ns ? (r.zig_median_ns / r.cpp_median_ns).toFixed(2) + 'x' : '-';
       lines.push(`| ${r.workload} | ${r.category} | ${r.hardfork} | ${r.gas_used ?? '-'} | ${r.parity ? 'exact' : 'MISMATCH'} | ${fmt(r.zig_median_ns)} | ${fmt(r.cpp_median_ns)} | ${ratio} |`);
     }
     lines.push('');
