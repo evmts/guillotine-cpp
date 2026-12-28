@@ -3,6 +3,7 @@
 #include "evm/evm.hpp"
 #include "test_util.hpp"
 #include "trie/mpt.hpp"
+#include "trie/rlp.hpp"
 
 using namespace guillotine;
 
@@ -514,4 +515,108 @@ TEST_CASE(transaction_diagnostics_are_distinct) {
     }
     CHECK_EQ(std::string_view{status_name(static_cast<Status>(255))}, "unknown");
     CHECK_EQ(std::string_view{tx_error_name(static_cast<TxError>(255))}, "unknown");
+}
+
+TEST_CASE(create_nonce_encoding_boundaries) {
+    // Cross-check the specialized address path with the general RLP encoder
+    // at the single-byte cutover and every change in encoded nonce length.
+    const uint64_t nonces[] = {0, 1, 126, 127, 128, 255, 256, 65535, 65536,
+                               1ULL << 24, 1ULL << 32, 1ULL << 40, 1ULL << 48,
+                               1ULL << 56, UINT64_MAX};
+    for (uint64_t nonce : nonces) {
+        Bytes payload, encoded;
+        rlp::encode_bytes(payload, sender.b, 20);
+        rlp::encode_uint(payload, u256{nonce});
+        rlp::encode_list(encoded, payload);
+        CHECK_EQ(create_address(sender, nonce), Address::from_word(keccak(encoded).to_word()));
+    }
+}
+
+TEST_CASE(create_deposit_failure_and_collision) {
+    for (const auto fork : {Fork::Frontier, Fork::Homestead, Fork::Berlin, Fork::London, Fork::Osaka}) {
+        for (const uint8_t byte : {0x00, 0xef}) {
+            for (int64_t gas : {217, 218, 219}) {
+                State state;
+                state.create_genesis_account(sender, 128, 100, {});
+                Evm vm(state, fork);
+                // Store one byte and return it. Four PUSH1s, MSTORE8 and
+                // memory expansion cost 18 gas. Code deposit costs 200.
+                const Bytes init{0x60, byte, 0x60, 0, 0x53, 0x60, 1, 0x60, 0, 0xf3};
+                Message msg;
+                msg.kind = CallKind::Create;
+                msg.sender = sender;
+                msg.gas = gas;
+                msg.value = 7;
+                msg.input = init.data();
+                msg.input_size = init.size();
+                const auto before = state_root(state);
+                const auto result = vm.create(msg, 128);
+                CHECK_EQ(result.created, create_address(sender, 128));
+                CHECK_EQ(result.output_size, 0u);
+                const bool forbidden = fork >= Fork::London && byte == 0xef;
+                const bool shortfall = gas < 218;
+                if (forbidden || (shortfall && fork >= Fork::Homestead)) {
+                    CHECK_EQ(result.status, forbidden ? Status::InvalidCode : Status::OutOfGas);
+                    CHECK_EQ(result.gas_left, 0);
+                    CHECK_EQ(state_root(state), before);
+                    continue;
+                }
+                CHECK_EQ(result.status, Status::Success);
+                CHECK_EQ(result.gas_left, shortfall ? gas - 18 : gas - 218);
+                CHECK(state.get(sender).balance == u256{93});
+                const auto& created = state.get(result.created);
+                CHECK(created.balance == u256{7});
+                CHECK_EQ(created.code.size(), shortfall ? 0u : 1u);
+                if (!shortfall) {
+                    CHECK_EQ(created.code_hash(), keccak(Bytes{byte}));
+                    const auto committed = state_root(state);
+                    const auto duplicate = vm.create(msg, 128);
+                    CHECK_EQ(duplicate.status, Status::CreateCollision);
+                    CHECK_EQ(duplicate.gas_left, 0);
+                    CHECK_EQ(state_root(state), committed);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(transaction_access_list_pricing_and_identity) {
+    // Warm storage keys are charged once at execution but a duplicate in
+    // the submitted list remains billable in intrinsic gas.
+    for (int copies : {0, 1, 2}) {
+        State state;
+        auto& account = state.create_genesis_account(target, 1, {}, gtest::unhex("5f545f5260205ff3"));
+        state.set_genesis_storage(account, {}, 42);
+        Evm vm(state, Fork::Osaka);
+        vm.block.gas_limit = 100000;
+        auto tx = transaction(TxType::AccessList);
+        for (int i = 0; i < copies; ++i) tx.access_list.push_back({target, {u256{}}});
+        const auto result = vm.transact(tx);
+        CHECK_EQ(result.error, TxError::None);
+        CHECK_EQ(result.status, Status::Success);
+        CHECK_EQ(result.gas_used, 21000u + 4300u * copies + (copies ? 100u : 2100u) + 15u);
+        CHECK(result.output_size == 32 && u256::from_be(result.output) == u256{42});
+    }
+
+    State state;
+    Evm vm(state, Fork::Osaka);
+    Message msg;
+    msg.code_address = msg.recipient = Address::from_word(4);
+    for (unsigned n = 0; n <= 256; ++n) {
+        Bytes input(n);
+        for (unsigned i = 0; i < n; ++i) input[i] = static_cast<uint8_t>(i + n);
+        msg.input = input.data();
+        msg.input_size = n;
+        msg.gas = 15 + 3 * ((n + 31) / 32);
+        const auto result = vm.call(msg);
+        CHECK_EQ(result.status, Status::Success);
+        CHECK_EQ(result.gas_left, 0);
+        CHECK_EQ(result.output_size, n);
+        CHECK(!n || (result.output_size == n && std::memcmp(input.data(), result.output, n) == 0));
+        --msg.gas;
+        const auto shortfall = vm.call(msg);
+        CHECK_EQ(shortfall.status, Status::PrecompileFailure);
+        CHECK_EQ(shortfall.gas_left, 0);
+        CHECK_EQ(shortfall.output_size, 0u);
+    }
 }
