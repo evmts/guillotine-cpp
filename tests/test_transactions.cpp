@@ -1,3 +1,4 @@
+#include <set>
 #include <thread>
 #include "evm/evm.hpp"
 #include "test_util.hpp"
@@ -371,4 +372,146 @@ TEST_CASE(transaction_fee_arithmetic_boundaries) {
     CHECK_EQ(state.get(sender).nonce, 8u);
     CHECK(state.get(target).balance == blob.value);
     CHECK(state.get(sender).balance == sub(sub(max, blob.value), u256{131072}));
+}
+
+TEST_CASE(transaction_admission_rollback) {
+    State state;
+    state.create_genesis_account(sender, 0, 1000000, {});
+    Evm vm(state, Fork::Osaka);
+    vm.block.gas_limit = 500000;
+    const auto root = state_root(state);
+    auto reject = [&](const Transaction& tx, TxError error) {
+        const auto epoch = state.epoch;
+        const auto result = vm.transact(tx);
+        CHECK_EQ(result.error, error);
+        CHECK_EQ(result.gas_used, 0u);
+        CHECK_EQ(result.output_size, 0u);
+        CHECK_EQ(state.epoch, epoch);
+        CHECK_EQ(state_root(state), root);
+        CHECK(!state.exists(target));
+    };
+
+    auto tx = transaction();
+    tx.chain_id = 2;
+    reject(tx, TxError::ChainIdMismatch);
+    tx.chain_id = 1;
+    tx.nonce = 1;
+    reject(tx, TxError::NonceMismatch);
+    tx.nonce = UINT64_MAX;
+    reject(tx, TxError::NonceMax);
+    tx.nonce = 0;
+    tx.value = 1000001;
+    reject(tx, TxError::InsufficientFunds);
+    tx.value = 0;
+    tx.gas_limit = 500001;
+    reject(tx, TxError::GasLimitExceedsBlock);
+    vm.block.gas_limit = 30000000;
+    tx.gas_limit = 16777217;
+    reject(tx, TxError::GasLimitExceedsCap);
+    tx.to.reset();
+    tx.gas_limit = 1000000;
+    tx.data.resize(49153);
+    reject(tx, TxError::InitcodeTooLarge);
+
+    auto blob = blob_tx(0);
+    reject(blob, TxError::BlobEmpty);
+    blob.to.reset();
+    reject(blob, TxError::BlobCreate);
+    blob = blob_tx(1);
+    blob.blob_hashes[0].b[0] = 2;
+    reject(blob, TxError::BlobBadVersion);
+    blob.blob_hashes[0].b[0] = 1;
+    vm.block.blob_base_fee = 1;
+    reject(blob, TxError::BlobFeeCapTooLow);
+
+    auto set_code = transaction(TxType::SetCode);
+    reject(set_code, TxError::SetCodeEmpty);
+    set_code.to.reset();
+    reject(set_code, TxError::SetCodeCreate);
+
+    vm.block.base_fee = 1;
+    reject(transaction(), TxError::FeeCapBelowBaseFee);
+    auto dynamic = transaction(TxType::DynamicFee);
+    reject(dynamic, TxError::FeeCapBelowBaseFee);
+    dynamic.max_fee = 1;
+    dynamic.max_priority_fee = 2;
+    reject(dynamic, TxError::TipAboveFeeCap);
+
+    // A valid transaction at the exact cap must still commit after every
+    // rejection above. Only execution gas is charged, independent of the cap.
+    vm.block.base_fee = 0;
+    tx = transaction();
+    tx.gas_limit = 16777216;
+    const auto result = vm.transact(tx);
+    CHECK_EQ(result.error, TxError::None);
+    CHECK_EQ(result.status, Status::Success);
+    CHECK_EQ(result.gas_used, 21000u);
+    CHECK_EQ(state.get(sender).nonce, 1u);
+}
+
+TEST_CASE(transaction_data_costs_and_settlement) {
+    // Count independent per-byte costs. Empty destinations and initcode
+    // beginning with STOP consume only intrinsic gas or the calldata floor.
+    uint32_t seed = 0x76233860;
+    for (int f = 0; f < kForkCount; ++f) {
+        const auto fork = static_cast<Fork>(f);
+        for (const bool create : {false, true}) {
+            for (size_t length : {0, 1, 2, 31, 32, 33, 63, 64, 65, 255, 256, 257}) {
+                State state;
+                state.create_genesis_account(sender, 0, 1000000, {});
+                Evm vm(state, fork);
+                vm.block.gas_limit = 1000000;
+                vm.block.coinbase = Address::from_word(0xbb);
+                vm.block.base_fee = fork >= Fork::London ? 1 : 0;
+                auto tx = transaction();
+                if (create) tx.to.reset();
+                tx.value = 17;
+                tx.gas_price = 2;
+
+                uint64_t gas = create && fork >= Fork::Homestead ? 53000 : 21000;
+                uint64_t floor = fork >= Fork::Prague ? 21000 : 0;
+                for (size_t i = 0; i < length; ++i) {
+                    seed = seed * 1664525u + 1013904223u;
+                    const uint8_t byte = (create && i == 0) || (seed & 1) ? 0 : static_cast<uint8_t>(seed >> 24);
+                    tx.data.push_back(byte);
+                    gas += byte == 0 ? 4 : fork < Fork::Istanbul ? 68 : 16;
+                    if (fork >= Fork::Prague) floor += byte == 0 ? 10 : 40;
+                    if (create && fork >= Fork::Shanghai && i % 32 == 0) gas += 2;
+                }
+                const auto schedule = vm.intrinsic_gas(tx);
+                CHECK_EQ(schedule.intrinsic, gas);
+                CHECK_EQ(schedule.floor, floor);
+                const uint64_t exact = gas > floor ? gas : floor;
+                tx.gas_limit = exact - 1;
+                const auto before = state_root(state);
+                CHECK_EQ(vm.transact(tx).error, gas < floor ? TxError::FloorGasTooLow : TxError::IntrinsicGasTooLow);
+                CHECK_EQ(state_root(state), before);
+
+                tx.gas_limit = exact;
+                const auto result = vm.transact(tx);
+                CHECK_EQ(result.error, TxError::None);
+                CHECK_EQ(result.status, Status::Success);
+                CHECK_EQ(result.gas_used, exact);
+                CHECK_EQ(state.get(sender).nonce, 1u);
+                CHECK(state.get(sender).balance == u256{1000000 - 17 - exact * 2});
+                CHECK(state.get(vm.block.coinbase).balance == u256{exact * (fork >= Fork::London ? 1u : 2u)});
+                CHECK(state.get(create ? result.created : target).balance == u256{17});
+            }
+        }
+    }
+}
+
+TEST_CASE(transaction_diagnostics_are_distinct) {
+    // Every result must have a stable discriminator for host logging.
+    std::set<std::string_view> statuses, errors;
+    for (unsigned i = 0; i <= static_cast<unsigned>(Status::DepthExceeded); ++i)
+        CHECK(statuses.insert(status_name(static_cast<Status>(i))).second);
+    for (unsigned i = 0; i <= static_cast<unsigned>(TxError::AuthorizationOverflow); ++i)
+        CHECK(errors.insert(tx_error_name(static_cast<TxError>(i))).second);
+    for (const auto& names : {statuses, errors}) {
+        CHECK(!names.contains(""));
+        CHECK(!names.contains("unknown"));
+    }
+    CHECK_EQ(std::string_view{status_name(static_cast<Status>(255))}, "unknown");
+    CHECK_EQ(std::string_view{tx_error_name(static_cast<TxError>(255))}, "unknown");
 }
