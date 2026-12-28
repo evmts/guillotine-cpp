@@ -36,14 +36,15 @@ BUILD_URL=$("$CFBOX" sign --hours 24 cache/guillotine-cpp-build-release-v2.tzst)
   "$REPO_ROOT" -- bash -euo pipefail -c '
 export DEBIAN_FRONTEND=noninteractive
 curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-echo "deb http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-20 main" > /etc/apt/sources.list.d/llvm.list
-apt-get update -qq && apt-get install -y -qq clang-20 lld-20 llvm-20 cmake ninja-build libgmp-dev libssl-dev zstd > /dev/null 2>&1
+echo "deb https://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-20 main" > /etc/apt/sources.list.d/llvm.list
+apt-get update -qq
+apt-get install -y -qq clang-20 lld-20 llvm-20 cmake ninja-build libgmp-dev libssl-dev zstd > /dev/null
 mkdir -p /opt /tmp/eest /tmp/bins /tmp/hillclimb
-curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C /opt &
+bash /work/scripts/bootstrap.sh deps &
 P1=$!
 P2=""; P3=""; P4=""; P5=""; P6=""
 if [[ "$NEED_EEST" == "1" ]]; then
-  curl -fsS "$EEST_URL" | zstd -dcq | tar -xf - -C /tmp/eest &
+  bash /work/scripts/bootstrap.sh eest &
   P2=$!
 fi
 if [[ "$NEED_BENCH" == "1" ]]; then

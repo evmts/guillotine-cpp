@@ -9,7 +9,7 @@ with tail-call dispatch, covering every hardfork from Frontier through Osaka.
 | --- | --- | --- |
 | Ethereum Execution Spec Tests `tests@v21.0.3`, state tests, Frontier..Osaka | **66,652 / 66,652 pass** in each of four tier configurations | `guillotine-cpp-eest` |
 | Parity with Zig Guillotine (`guillotine-compare`) on 45 workloads, warm and cold | **270 / 270 exact** across three paired rounds on success, gas used, and output bytes | `scripts/parity.mjs` |
-| Unit tests | **48 cases, 655,552 checks, 0 failures** | `guillotine_cpp_tests` |
+| Unit tests | **65 cases, 662,757 checks, 0 failures** | `guillotine_cpp_tests` |
 | Speed against Zig Guillotine, same machine, same job | **1.600× warm, 1.602× cold** on the 214-workload fleet composite. **1.389× warm, 1.290× cold** on the 45-workload suite | `guillotine-cpp-bench` |
 
 The previous C++ commit scored 1.554× Zig warm and 1.424× cold when rebuilt and run alongside this version on the 214-workload suite. [Benchmark tables](BENCHMARKS.md) · [Performance audit](PERF_REVIEW.md)
@@ -157,6 +157,21 @@ NEED_BENCH=1 ./scripts/cf_run.sh "./scripts/ci.sh parity"
 ```
 
 ## Binaries
+
+### MCOPY verification
+
+If the native or EEST archive is missing, the Cloudflare wrapper downloads
+checksum-verified upstream sources or fixtures. Run the following from a clean checkout.
+
+```sh
+./scripts/cf_run.sh 'apt-get install -y python3-z3 && /usr/bin/python3 tests/prove_mcopy.py && python3 tests/check_mcopy.py'
+```
+
+The solver checks the nonempty extent and pricing model. Four unsatisfiable
+counterexample queries and two satisfiable controls are expected. The interpreter
+tests compare 448 generated transactions against a byte snapshot at the exact
+gas limit and one gas below. The mutation runner builds a temporary copy and
+requires these tests to reject three incorrect implementations.
 
 ### `guillotine_cpp_tests`
 

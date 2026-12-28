@@ -264,6 +264,91 @@ TEST_CASE(evm_logs_transient_and_copy_opcodes) {
     CHECK_EQ(gtest::hex(cc.output), "385f5f39385ff3");
 }
 
+TEST_CASE(evm_mcopy_snapshot_and_gas) {
+    // Compare MCOPY to a snapshot of the input, including untouched bytes.
+    // Returning MSIZE bytes makes growth observable even when only the source
+    // extends past the previous allocation.
+    uint32_t seed = 0x5656cafe;
+    auto next = [&]() { return seed = seed * 1664525u + 1013904223u; };
+    auto check_copy = [&](unsigned dst, unsigned src, unsigned n) {
+        const int before = gtest::failures();
+        Bytes input(64);
+        uint64_t intrinsic = 21000;
+        for (auto& byte : input) {
+            byte = static_cast<uint8_t>(next() >> 24);
+            intrinsic += byte ? 16 : 4;
+        }
+        Bytes expected = input;
+        if (n) {
+            while (expected.size() < dst + n || expected.size() < src + n)
+                expected.resize(expected.size() + 32);
+            for (unsigned i = 0; i < n; ++i)
+                expected[dst + i] = src + i < input.size() ? input[src + i] : 0;
+        }
+
+        Bytes code = hex("60405f5f37"); // CALLDATACOPY(0, 0, 64)
+        for (unsigned operand : {n, src, dst})
+            code.insert(code.end(), {0x61, static_cast<uint8_t>(operand >> 8), static_cast<uint8_t>(operand)});
+        code.insert(code.end(), {0x5e, 0x59, 0x5f, 0xf3}); // MCOPY, MSIZE, PUSH0, RETURN
+
+        // 16 for setup (including two copied words), 12 for the three PUSH2s
+        // and MCOPY base, 4 for the return sequence. Add total memory cost once.
+        const uint64_t words = expected.size() / 32;
+        const uint64_t gas = intrinsic + 16 + 12 + 4 + 3 * (n / 32 + (n % 32 != 0)) +
+                             3 * words + words * words / 512;
+        const Out exact = run(Fork::Cancun, code, input, gas);
+        CHECK_EQ(exact.error, TxError::None);
+        CHECK_EQ(exact.status, Status::Success);
+        CHECK_EQ(exact.gas_used, gas);
+        CHECK_EQ(exact.output, expected);
+        const Out short_by_one = run(Fork::Cancun, code, input, gas - 1);
+        CHECK_EQ(short_by_one.error, TxError::None);
+        CHECK_EQ(short_by_one.status, Status::OutOfGas);
+        CHECK_EQ(short_by_one.gas_used, gas - 1);
+        CHECK(short_by_one.output.empty());
+        if (before != gtest::failures())
+            std::fprintf(stderr, "MCOPY dst=%u src=%u n=%u data=%s\n", dst, src, n, gtest::hex(input).c_str());
+    };
+    for (unsigned n : {0, 1, 2, 31, 32, 33, 63, 64, 65, 704, 705, 4097}) {
+        for (unsigned offset : {0, 1, 31, 32, 63, 64, 65, 4095}) {
+            check_copy(offset, 0, n);
+            check_copy(0, offset, n);
+        }
+    }
+    for (int i = 0; i < 256; ++i) {
+        const unsigned dst = (next() >> 16) % 96;
+        const unsigned src = (next() >> 16) % 96;
+        check_copy(dst, src, (next() >> 16) % 129);
+    }
+}
+
+TEST_CASE(evm_mcopy_extreme_operands) {
+    // Zero length ignores both 256-bit offsets. MSIZE must still be zero.
+    const std::string max = "7f" + std::string(64, 'f');
+    const auto empty = hex("5f" + max + max + "5e595ff3");
+    const Out ok = run(Fork::Cancun, empty, {}, 21000 + 2 + 6 + 3 + 4);
+    CHECK_EQ(ok.status, Status::Success);
+    CHECK_EQ(ok.gas_used, 21015u);
+    CHECK(ok.output.empty());
+    CHECK_EQ(run(Fork::Shanghai, empty).status, Status::InvalidOpcode);
+
+    // Isolate each guard, including a 64-bit value just above the memory limit.
+    for (const auto& big : {max, std::string("640100000001")}) {
+        for (const auto& operands : {big + "5f5f", "6001" + big + "5f", "60015f" + big}) {
+            const auto out = run(Fork::Cancun, hex(operands + "5e00"), {}, 22000);
+            CHECK_EQ(out.status, Status::OutOfGas);
+            CHECK_EQ(out.gas_used, 22000u);
+            CHECK(out.output.empty());
+        }
+    }
+    // Copy one word into fresh memory, exhausting gas during expansion
+    // (12 execution gas) or during the per-word charge (15 execution gas).
+    const auto copy = hex("6020600060005e00");
+    for (uint64_t gas : {21012, 21015})
+        CHECK_EQ(run(Fork::Cancun, copy, {}, gas).status, Status::OutOfGas);
+    CHECK_EQ(run(Fork::Cancun, copy, {}, 21018).status, Status::Success);
+}
+
 TEST_CASE(evm_transaction_validation) {
     State st;
     st.create_genesis_account(addr(0xaa), 5, u256{1000000}, {});
