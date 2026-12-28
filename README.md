@@ -9,7 +9,7 @@ with tail-call dispatch, covering every hardfork from Frontier through Osaka.
 | --- | --- | --- |
 | Ethereum Execution Spec Tests `tests@v21.0.3`, state tests, Frontier..Osaka | **66,652 / 66,652 pass** in each of four tier configurations | `guillotine-cpp-eest` |
 | Parity with Zig Guillotine (`guillotine-compare`) on 45 workloads, warm and cold | **270 / 270 exact** across three paired rounds on success, gas used, and output bytes | `scripts/parity.mjs` |
-| Unit tests | **65 cases, 662,757 checks, 0 failures** | `guillotine_cpp_tests` |
+| Unit tests | **68 cases, 709,551 checks, 0 failures** | `guillotine_cpp_tests` |
 | Speed against Zig Guillotine, same machine, same job | **1.600× warm, 1.602× cold** on the 214-workload fleet composite. **1.389× warm, 1.290× cold** on the 45-workload suite | `guillotine-cpp-bench` |
 
 The previous C++ commit scored 1.554× Zig warm and 1.424× cold when rebuilt and run alongside this version on the 214-workload suite. [Benchmark tables](BENCHMARKS.md) · [Performance audit](PERF_REVIEW.md)
@@ -179,6 +179,7 @@ Unit tests: `uint256` checked differentially against GMP, Keccak, RLP, the Merkl
 trie, every precompile against known vectors, opcode programs, transaction validation, and a
 fuzz test that runs 12,000 random programs through all four tier configurations and requires
 identical halt class (success, revert, or exceptional halt), gas, output, and state root.
+The opcode activation suite runs every byte on all 15 supported forks and checks the result against a separate list of activation rules. Hex tests cover every input byte, both prefixes and the address and word length limits.
 A block guard can detect a different exceptional condition first in Tier 1.
 
 For embedding, set custom blob limits on `BlockContext::max_blobs_per_block`. The

@@ -559,3 +559,71 @@ TEST_CASE(evm_thread_stack_isolates_reentrant_roots) {
         if (result.output_size == 32) CHECK_EQ(u256::from_be(result.output), u256{0x1234});
     }
 }
+
+TEST_CASE(evm_opcode_activation_matrix) {
+    // Fork deltas are expressed as wire bytes, independently of the enum.
+    const char* names[] = {"Frontier", "Homestead", "TangerineWhistle", "SpuriousDragon", "Byzantium",
+                           "Constantinople", "Petersburg", "Istanbul", "Berlin", "London", "Paris",
+                           "Shanghai", "Cancun", "Prague", "Osaka"};
+    static_assert(std::size(names) == kForkCount);
+    bool active[256]{};
+    auto enable = [&](int first, int last) {
+        for (int op = first; op <= last; ++op) active[op] = true;
+    };
+    enable(0x00, 0x0b);
+    enable(0x10, 0x1a);
+    active[0x20] = true;
+    enable(0x30, 0x3c);
+    enable(0x40, 0x45);
+    enable(0x50, 0x5b);
+    enable(0x60, 0xa4);
+    enable(0xf0, 0xf3);
+    active[0xff] = true;
+    for (int i = 0; i < kForkCount; ++i) {
+        const Fork fork = static_cast<Fork>(i);
+        CHECK_EQ(fork_name(fork), names[i]);
+        switch (fork) {
+        case Fork::Homestead: active[0xf4] = true; break;
+        case Fork::Byzantium: active[0x3d] = active[0x3e] = active[0xfa] = active[0xfd] = true; break;
+        case Fork::Constantinople:
+            enable(0x1b, 0x1d);
+            active[0x3f] = active[0xf5] = true;
+            break;
+        case Fork::Istanbul: active[0x46] = active[0x47] = true; break;
+        case Fork::London: active[0x48] = true; break;
+        case Fork::Shanghai: active[0x5f] = true; break;
+        case Fork::Cancun:
+            enable(0x49, 0x4a);
+            enable(0x5c, 0x5e);
+            break;
+        case Fork::Osaka: active[0x1e] = true; break;
+        default: break;
+        }
+        const auto table = make_op_table(fork);
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            const int before = gtest::failures();
+            const auto& entry = table[byte];
+            CHECK_EQ(entry.gas >= 0, active[byte]);
+            CHECK_EQ(op_table(fork)[byte].gas, entry.gas);
+            CHECK_EQ(op_table(fork)[byte].in, entry.in);
+            CHECK_EQ(op_table(fork)[byte].out, entry.out);
+
+            // Supply enough zero operands for SWAP16, CALL and LOG4. JUMP
+            // takes the next marker and JUMPI falls through. PUSHn may be truncated.
+            Bytes code(37);
+            for (int k = 0; k < 17; ++k) code[k * 2] = 0x60;
+            if (byte == 0x56) code[33] = 35;
+            code[34] = static_cast<uint8_t>(byte);
+            code[35] = 0x5b;
+            const auto out = run(fork, code, {}, 100000);
+            CHECK_EQ(out.error, TxError::None);
+            CHECK_EQ(out.status, !active[byte] ? Status::InvalidOpcode :
+                                 byte == 0xfd ? Status::Revert : Status::Success);
+            CHECK_EQ(out.gas_used == 100000, !active[byte]);
+            CHECK(out.output.empty());
+            if (before != gtest::failures())
+                std::fprintf(stderr, "fork=%s opcode=0x%02x\n", names[i], byte);
+        }
+    }
+    CHECK_EQ(fork_name(static_cast<Fork>(255)), "Unknown");
+}
