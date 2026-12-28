@@ -31,6 +31,23 @@ function benchmarkChecks() {
   const empty = invoke('./build/guillotine_cpp_tests', ['no_such_case_219697'], false);
   assert.match(empty.stderr, /No tests matched/);
   write(workload());
+  const sampling = ['--workload', file, '--target-ms', '0'];
+  for (const [flag, value] of [
+    ['--min-samples', '2O'], ['--max-samples', '10000001'], ['--iterations', '0'],
+    ['--warmup', '-1'], ['--target-ms', '18446744073710'], ['--iterations', '18446744073709551616'],
+    ['--max-samples', ' 20'], ['--target-ms', ''], ['--warmup', '+1'],
+  ]) {
+    const r = invoke(bench, [...sampling, flag, value], false);
+    assert.equal(r.status, 2);
+    assert.equal(r.stdout, '');
+    assert.ok(r.stderr.includes(flag) && r.stderr.includes("'" + value + "'"), r.stderr);
+  }
+  const reversed = invoke(bench, [...sampling, '--min-samples', '21', '--max-samples', '20'], false);
+  assert.equal(reversed.status, 2);
+  assert.match(reversed.stderr, /--min-samples 21.*--max-samples 20/);
+  const twenty = JSON.parse(invoke(bench, [...sampling, '--min-samples', '20']).stdout);
+  assert.equal(twenty.samples, 20);
+  assert.equal(twenty.samples_ns.length, 20);
   for (const n of [0, 1, 2, 20]) {
     const flags = [...args, '--warmup', String(n)];
     const sampled = JSON.parse(invoke(bench, flags).stdout);

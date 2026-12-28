@@ -7,6 +7,7 @@
 // Prints one JSON line. Every sample is checked for success, exact gas, and exact output
 // against the first run.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -261,6 +262,8 @@ void* run_thread(void*) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Bound the up-front sample allocation as in the C and Wasm runners.
+    constexpr size_t max_count = 10'000'000;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
         const auto next = [&]() -> const char* {
@@ -270,22 +273,40 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        const auto count = [&](uint64_t minimum, uint64_t maximum) {
+            const char* token = next();
+            const char* end = token + std::strlen(token);
+            uint64_t value;
+            const auto [ptr, error] = std::from_chars(token, end, value, 10);
+            if (error != std::errc{} || ptr != end || value < minimum || value > maximum) {
+                std::fprintf(stderr, "guillotine-cpp-bench: invalid %s '%s', expected a decimal integer from %llu to %llu\n",
+                             a.data(), token, static_cast<unsigned long long>(minimum),
+                             static_cast<unsigned long long>(maximum));
+                std::exit(2);
+            }
+            return value;
+        };
         if (a == "--workload") g_opts.workload = next();
         else if (a == "--trace") g_opts.trace = next();
         else if (a == "--trace-profile") g_opts.profile = next();
         else if (a == "--engine") g_opts.engine = next();
         else if (a == "--mode") g_opts.mode = next();
-        else if (a == "--warmup") g_opts.warmup = std::strtoull(next(), nullptr, 10);
-        else if (a == "--min-samples") g_opts.min_samples = std::strtoull(next(), nullptr, 10);
-        else if (a == "--max-samples") g_opts.max_samples = std::strtoull(next(), nullptr, 10);
-        else if (a == "--iterations") g_opts.min_samples = g_opts.max_samples = std::strtoull(next(), nullptr, 10);
-        else if (a == "--target-ms") g_opts.target_ms = std::strtoull(next(), nullptr, 10);
+        else if (a == "--warmup") g_opts.warmup = count(0, max_count);
+        else if (a == "--min-samples") g_opts.min_samples = count(1, max_count);
+        else if (a == "--max-samples") g_opts.max_samples = count(1, max_count);
+        else if (a == "--iterations") g_opts.min_samples = g_opts.max_samples = count(1, max_count);
+        else if (a == "--target-ms") g_opts.target_ms = count(0, UINT64_MAX / 1'000'000);
         else {
             std::fprintf(stderr, "guillotine-cpp-bench: unknown argument %s\n", argv[i]);
             return 2;
         }
     }
-    if ((!g_opts.trace.empty() && !g_opts.profile.empty()) || g_opts.workload.empty() || g_opts.max_samples == 0 || g_opts.min_samples == 0 || g_opts.min_samples > g_opts.max_samples) {
+    if (g_opts.min_samples > g_opts.max_samples) {
+        std::fprintf(stderr, "guillotine-cpp-bench: --min-samples %zu exceeds --max-samples %zu\n",
+                     g_opts.min_samples, g_opts.max_samples);
+        return 2;
+    }
+    if ((!g_opts.trace.empty() && !g_opts.profile.empty()) || g_opts.workload.empty()) {
         std::fprintf(stderr, "usage: guillotine-cpp-bench --workload <path.json> --engine guillotine-cpp "
                              "--mode cold|warm [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N] [--trace path|- | --trace-profile path|-]\n");
         return 2;

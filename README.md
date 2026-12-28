@@ -207,9 +207,14 @@ last line is `EEST SUMMARY: passed=X failed=Y total=Z`.
 
 ```
 guillotine-cpp-bench --workload <path.json> --engine guillotine-cpp --mode cold|warm
-                     [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N]
+                     [--warmup N] [--iterations N | [--min-samples N] [--max-samples N]] [--target-ms N]
                      [--trace <path|-> | --trace-profile <path|->]
 ```
+
+Use decimal digits only for sampling options. Sample counts range from 1 to 10,000,000
+and warmup counts from 0 to 10,000,000. The default sample range is 15 to 200.
+Set `--target-ms 0` to stop at the minimum, or use `--iterations 20` to fix both
+bounds at 20.
 
 A sampled benchmark prints one JSON line.
 
